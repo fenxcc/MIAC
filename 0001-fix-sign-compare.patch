@@ -1,0 +1,32 @@
+From 5bba1f3e56ecff03a7169c3d4a63675c7c3eb86d Mon Sep 17 00:00:00 2001
+From: fengxiao-cui <cuixiaofeng1@huawei.com>
+Date: Wed, 11 Mar 2026 16:49:32 +0800
+Subject: [PATCH] fix sign-compare
+
+---
+ tensorflow/core/framework/tensor_shape.h | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/tensorflow/core/framework/tensor_shape.h b/tensorflow/core/framework/tensor_shape.h
+index 59764cfcf39..31fb37b24e7 100644
+--- a/tensorflow/core/framework/tensor_shape.h
++++ b/tensorflow/core/framework/tensor_shape.h
+@@ -95,10 +95,13 @@ class TensorShapeRep {
+   // Return the multiplier for a specific dynamic dimension.
+   // -1 if the dimension is not dynamic.
+   xla::DynExpr* get_expression(int64_t dimension) const {
+-    if (dimension >= expressions_.size()) {
++    // Guard against negative indices and avoid signed/unsigned comparison
++    if (dimension < 0) return nullptr;
++    const size_t dim = static_cast<size_t>(dimension);
++    if (dim >= expressions_.size()) {
+       return nullptr;
+     }
+-    return expressions_[dimension];
++    return expressions_[dim];
+   }
+ 
+  protected:
+-- 
+2.28.0.windows.1
+
