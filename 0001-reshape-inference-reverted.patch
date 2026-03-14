@@ -1,0 +1,40 @@
+From c3380206c1f2a82328e0c0e85855c56c81b30184 Mon Sep 17 00:00:00 2001
+From: Utku Saglam <utku.saglam@h-partners.com>
+Date: Fri, 13 Mar 2026 19:00:37 +0800
+Subject: [PATCH 1/2] reshape inference reverted
+
+---
+ tensorflow/core/ops/array_ops.cc | 10 ----------
+ 1 file changed, 10 deletions(-)
+
+diff --git a/tensorflow/core/ops/array_ops.cc b/tensorflow/core/ops/array_ops.cc
+index 60acc6c9d0b..8d53c6dbb38 100644
+--- a/tensorflow/core/ops/array_ops.cc
++++ b/tensorflow/core/ops/array_ops.cc
+@@ -210,11 +210,6 @@ absl::Status SetOutputShapeForReshape(InferenceContext* c) {
+       for (int32_t i = 0; i < c->Rank(out); ++i) {
+         DimensionHandle dim = c->Dim(out, i);
+         if (!c->ValueKnown(dim)) {
+-          if (c->GetDimExpr(dim) != nullptr) {
+-            TF_RETURN_IF_ERROR(
+-                c->Multiply(known_out_elems, dim, &known_out_elems));
+-            continue;
+-          }
+           if (out_unknown_idx >= 0) {
+             too_many_unknown = true;
+             break;
+@@ -233,11 +228,6 @@ absl::Status SetOutputShapeForReshape(InferenceContext* c) {
+       for (int32_t i = 0; i < c->Rank(in); ++i) {
+         DimensionHandle dim = c->Dim(in, i);
+         if (!c->ValueKnown(dim)) {
+-          if (c->GetDimExpr(dim) != nullptr) {
+-            TF_RETURN_IF_ERROR(
+-                c->Multiply(known_in_elems, dim, &known_in_elems));
+-            continue;
+-          }
+           if (in_unknown_idx >= 0) {
+             too_many_unknown = true;
+             break;
+-- 
+2.28.0.windows.1
+
