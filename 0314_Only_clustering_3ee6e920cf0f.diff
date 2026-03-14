@@ -1,0 +1,689 @@
+diff --git a/tensorflow/compiler/jit/flags.cc b/tensorflow/compiler/jit/flags.cc
+index 5d8a1904ab4..41a2f89f49b 100644
+--- a/tensorflow/compiler/jit/flags.cc
++++ b/tensorflow/compiler/jit/flags.cc
+@@ -110,10 +110,13 @@ void AppendMarkForCompilationPassFlagsInternal(std::vector<Flag>* flag_list) {
+            "Maximum number of operators in an XLA compilation."),
+       Flag("tf_xla_annotate_cluster_id",
+            &mark_for_compilation_flags->tf_xla_annotate_cluster_id,
+-           "Allow operator names to influence clustering scheume."
++           "Allow operator names to influence clustering scheme."
+            "Operators whose name starting with .cluster.{id} will likely"
+            "to be clustered together if the ids are the same number. "
+            ".cluster.none will not be clustered with those having numbered id"),
++      Flag("tf_xla_cluster_single_dynamic_dim",
++           &mark_for_compilation_flags->tf_xla_cluster_single_dynamic_dim,
++           "Only allow clustering of a single dynamic dimension."),
+       Flag("tf_xla_cluster_parallel",
+            &mark_for_compilation_flags->tf_xla_cluster_parallel,
+            "Split parallel compute subgraph info different clusters"),
+diff --git a/tensorflow/compiler/jit/flags.h b/tensorflow/compiler/jit/flags.h
+index 971dd8a7a38..93fdc016860 100644
+--- a/tensorflow/compiler/jit/flags.h
++++ b/tensorflow/compiler/jit/flags.h
+@@ -125,6 +125,8 @@ struct MarkForCompilationPassFlags {
+   // Setting it to -1 disables marking clusters megamorphic.
+   // Setting it to 0 uses the default behaviour of TensorFlow.
+   int64_t tf_xla_threshold_for_megamorphic;
++
++  bool tf_xla_cluster_single_dynamic_dim;  // New flag for single dynamic dim clustering
+ };
+ 
+ // Flags associated with XLA Sparse Core.
+diff --git a/tensorflow/compiler/jit/kernels/xla_ops.cc b/tensorflow/compiler/jit/kernels/xla_ops.cc
+index 0fbdf8395e8..01f16c622e9 100644
+--- a/tensorflow/compiler/jit/kernels/xla_ops.cc
++++ b/tensorflow/compiler/jit/kernels/xla_ops.cc
+@@ -1097,7 +1097,7 @@ XlaRunOp::XlaRunOp(OpKernelConstruction* ctx)
+ void XlaRunOp::Compute(OpKernelContext* ctx) {
+   VLOG(3) << "XlaRunOp " << def().name();
+   Tensor key_tensor = ctx->input(ctx->num_inputs() - 1);
+-
++  std::vector<const Tensor*> inputs = InputsFromContext(ctx);
+   bool use_pjrt =
+       GetXlaOpsCommonFlags()
+           ->tf_xla_use_device_api.IsEnabledInXlaCompileAndRunForDevice(
+@@ -1181,22 +1181,54 @@ void XlaRunOp::Compute(OpKernelContext* ctx) {
+ 
+   MarkForCompilationPassFlags* flags = GetMarkForCompilationPassFlags();
+   if (flags->tf_xla_enable_dynamic_sizes) {
+-    BatchSizeResource* bsr = nullptr;
+-    ScopedStepContainer* step_container = ctx->step_container();
+-
+-    absl::Status st = step_container->Lookup<BatchSizeResource>(
+-        ctx->resource_manager(), BatchSizeResourceName, &bsr);
+-
+-    if (st.ok()) {
+-      run_options.set_batch_size(bsr->GetBatchSize());
+-      VLOG(1) << "run_options.batch_size is set to: "
+-              << run_options.batch_size() << ". step_id: " << ctx->step_id();
+-      bsr->Unref();
+-
+-    } else if (IsNotFound(st)) {
+-      VLOG(1) << "Warning: Not found BatchSizeResource in step_container.";
++    bool is_set = false;
++    std::set<int64_t> dyn_vals;
++    for (int i = 0; i < closure.compilation_result()->xla_input_shapes.size(); i++) {
++      const auto& xlaShape = closure.compilation_result()->xla_input_shapes[i];
++      if (!xlaShape.IsArray() || xlaShape.expressions().empty()) continue;
++      for (int dim = 0; dim < xlaShape.expressions().size(); dim++) {
++        xla::DynExpr* expr = xlaShape.expressions(dim);
++        if (expr && expr->is_dynamic()) {
++          int64_t size = inputs[i]->shape().dim_size(dim);
++          int64_t dyn_val = expr->solve(size); // TODO: check if the result is correct later.
++          VLOG(1) << "Found dynamic input, real size is: " << size
++                        << ", dyn_val is " << dyn_val;
++          if (dyn_val == -1) {
++            VLOG(1) << "Warning: Failed to solve the expression";
++            continue;
++          }
++          dyn_vals.insert(dyn_val);
++        }
++      }
++    }
++  
++    if (dyn_vals.size() == 1) {
++      run_options.set_batch_size(*(dyn_vals.begin()));
++      is_set = true;
+     } else {
+-      OP_REQUIRES_OK(ctx, st);
++      // Found multiple variables
++      VLOG(1) << "Warning: Found multiple variables";
++    }
++    
++    if (!is_set) {
++      // TODO: Fallback to BatchSizeResource for now. Remove it later.
++      BatchSizeResource* bsr = nullptr;
++      ScopedStepContainer* step_container = ctx->step_container();
++
++      absl::Status st = step_container->Lookup<BatchSizeResource>(
++          ctx->resource_manager(), BatchSizeResourceName, &bsr);
++
++      if (st.ok()) {
++        run_options.set_batch_size(bsr->GetBatchSize());
++        VLOG(1) << "run_options.batch_size is set to: "
++                << run_options.batch_size() << ". step_id: " << ctx->step_id();
++        bsr->Unref();
++
++      } else if (IsNotFound(st)) {
++        VLOG(1) << "Warning: Not found BatchSizeResource in step_container.";
++      } else {
++        OP_REQUIRES_OK(ctx, st);
++      }
+     }
+   }
+ 
+@@ -1228,7 +1260,8 @@ void XlaRunOp::Compute(OpKernelContext* ctx) {
+       launch_context.PopulateOutputs(
+           ctx, closure.compilation_result(), execution_output->ConsumeResult(),
+           /*missing_ctx_input_prefix=*/closure.num_constant_args(),
+-          absl::MakeSpan(*variable_infos), input_output_alias, snapshot_ptrs));
++          absl::MakeSpan(*variable_infos), input_output_alias, snapshot_ptrs,
++          &run_options));
+ }
+ 
+ XlaMergeOp::XlaMergeOp(OpKernelConstruction* ctx) : OpKernel(ctx) {}
+diff --git a/tensorflow/compiler/jit/mark_for_compilation_pass.cc b/tensorflow/compiler/jit/mark_for_compilation_pass.cc
+index 0b33abc4612..82b920e9b14 100644
+--- a/tensorflow/compiler/jit/mark_for_compilation_pass.cc
++++ b/tensorflow/compiler/jit/mark_for_compilation_pass.cc
+@@ -135,6 +135,8 @@ class MarkForCompilationPassImpl {
+     int annotate_cluster_id;
+ 
+     bool enable_cluster_parallel;
++
++    bool cluster_single_dynamic_dim;  // New flag to control single dynamic dim clustering
+   };
+ 
+   MarkForCompilationPassImpl(DebugOptions debug_options, Graph* graph,
+@@ -261,9 +263,12 @@ class MarkForCompilationPassImpl {
+     void set_annotated_id(int id) { annotated_id_ = id; }
+     int chain_id() const {return chain_id_;}
+     void set_chain_id(int id) {chain_id_ = id;}
++    void add_dim_var(int dim_var) { dim_vars_.insert(dim_var); }
++    const std::set<int>& dim_vars() const { return dim_vars_; }
+ 
+    private:
+     int annotated_id_ = -1;
++    std::set<int> dim_vars_;
+     int chain_id_ = -1;
+     int cluster_size_ = 1;
+     int cycles_graph_node_id_;
+@@ -337,6 +342,7 @@ class MarkForCompilationPassImpl {
+   }
+ 
+   absl::Status AssignAnnotatedClusterIDs();
++  absl::Status AssignDimVars();
+   void collectInputNodes(std::set<Node*> &path_nodes);
+   void collectMergeNodes(const std::vector<Node*>& nodeSet,
+                          std::set<Node*> &merger_nodes);
+@@ -680,6 +686,166 @@ absl::Status IgnoreResourceOpForSafetyAnalysis(
+   }
+   return absl::OkStatus();
+ }
++// node mapping to multiple vectors of expressions (one for each output in
++// order)
++static std::map<std::string, std::vector<std::vector<std::unique_ptr<DimExpr>>>>
++    expr_map;
++// Helper to convert ExpressionProto to a readable string.
++std::string ExprProtoToString(const ExpressionProto& e) {
++  switch (e.node_type_case()) {
++    case ExpressionProto::kConstantValue:
++      return std::to_string(e.constant_value());
++    case ExpressionProto::kVariableId:
++      return absl::StrCat("Var(", e.variable_id(), ")");
++    case ExpressionProto::kAddNode:
++      return absl::StrCat("(", ExprProtoToString(e.add_node().lhs()), " + ",
++                         ExprProtoToString(e.add_node().rhs()), ")");
++    case ExpressionProto::kSubNode:
++      return absl::StrCat("(", ExprProtoToString(e.sub_node().lhs()), " - ",
++                         ExprProtoToString(e.sub_node().rhs()), ")");
++    case ExpressionProto::kMulNode:
++      return absl::StrCat("(", ExprProtoToString(e.mul_node().lhs()), " * ",
++                         ExprProtoToString(e.mul_node().rhs()), ")");
++    case ExpressionProto::kDivNode:
++      return absl::StrCat("(", ExprProtoToString(e.div_node().lhs()), " / ",
++                         ExprProtoToString(e.div_node().rhs()), ")");
++    default:
++      return "<none>";
++  }
++}
++
++std::unique_ptr<DimExpr> ExprFromProto(const ExpressionProto& proto) {
++  switch (proto.node_type_case()) {
++    case ExpressionProto::kConstantValue:
++      return DimExpr::Cons(proto.constant_value());
++    case ExpressionProto::kVariableId:
++      return DimExpr::Var(proto.variable_id());
++    case ExpressionProto::kAddNode: {
++      auto lhs = ExprFromProto(proto.add_node().lhs());
++      auto rhs = ExprFromProto(proto.add_node().rhs());
++      // Note: These are owning pointers, but ExprAdd takes raw pointers.
++      // The caller must manage lifetime appropriately.
++      return std::make_unique<ExprAdd>(lhs.release(), rhs.release());
++    }
++    case ExpressionProto::kSubNode: {
++      auto lhs = ExprFromProto(proto.sub_node().lhs());
++      auto rhs = ExprFromProto(proto.sub_node().rhs());
++      return std::make_unique<ExprSub>(lhs.release(), rhs.release());
++    }
++    case ExpressionProto::kMulNode: {
++      auto lhs = ExprFromProto(proto.mul_node().lhs());
++      auto rhs = ExprFromProto(proto.mul_node().rhs());
++      return std::make_unique<ExprMul>(lhs.release(), rhs.release());
++    }
++    case ExpressionProto::kDivNode: {
++      auto lhs = ExprFromProto(proto.div_node().lhs());
++      auto rhs = ExprFromProto(proto.div_node().rhs());
++      return std::make_unique<ExprDiv>(lhs.release(), rhs.release());
++    }
++    case ExpressionProto::NODE_TYPE_NOT_SET:
++    default:
++      return nullptr;
++  }
++}
++
++static xla::DynExpr* DimExprToDynExpr(const DimExpr* e) {
++  switch (e->kind()) {
++    case DimExpr::Kind::kConstant: {
++      auto* ac = static_cast<const Constant*>(e);
++      return xla::DynExpr::_(ac->value());
++    }
++    case DimExpr::Kind::kVariable: {
++      auto* av = static_cast<const Variable*>(e);
++      return xla::DynExpr::V(av->id());  // Use 1 all the time for now
++    }
++    case DimExpr::Kind::kAdd: {
++      auto* ee = static_cast<const ExprAdd*>(e);
++      return *DimExprToDynExpr(ee->lhs()) + *DimExprToDynExpr(ee->rhs());
++    }
++    case DimExpr::Kind::kSub: {
++      auto* ee = static_cast<const ExprSub*>(e);
++      return *DimExprToDynExpr(ee->lhs()) - *DimExprToDynExpr(ee->rhs());
++    }
++    case DimExpr::Kind::kMul: {
++      auto* ee = static_cast<const ExprMul*>(e);
++      return *DimExprToDynExpr(ee->lhs()) * *DimExprToDynExpr(ee->rhs());
++    }
++    case DimExpr::Kind::kDiv: {
++      auto* ee = static_cast<const ExprDiv*>(e);
++      return *DimExprToDynExpr(ee->lhs()) / *DimExprToDynExpr(ee->rhs());
++    }
++  }
++  return nullptr;
++}
++
++// Runs Grappler static inference and logs any ExpressionProto found in output
++// tensor shapes (from GraphProperties, not from _output_shapes attrs).
++void LogExpressionsViaGraphProperties(const tensorflow::Graph& graph) {
++  using tensorflow::ExpressionProto;
++  using tensorflow::GraphDef;
++  using tensorflow::NodeDef;
++  using tensorflow::TensorShapeProto;
++  using tensorflow::grappler::GraphProperties;
++  using tensorflow::grappler::GrapplerItem;
++
++  GraphDef graph_def;
++  graph.ToGraphDef(&graph_def);
++
++  GrapplerItem item;
++  item.id = "mark_for_compilation_pass_expr_dump";
++  item.graph = graph_def;
++
++  GraphProperties props(item);
++
++  absl::Status st = props.InferStatically(
++      /*assume_valid_feeds=*/false,
++      /*aggressive_shape_inference=*/false,
++      /*include_input_tensor_values=*/false,
++      /*include_output_tensor_values=*/false);
++
++  if (!st.ok()) {
++    LOG(ERROR) << "[EXPR][GP] InferStatically failed: " << st.message();
++    return;
++  }
++
++  int found = 0;
++  VLOG(1) << "[EXPR][GP] === GraphProperties output expr dump ===";
++
++
++  for (const NodeDef& n : graph_def.node()) {
++    if (!props.HasOutputProperties(n.name())) continue;
++    const auto& outs = props.GetOutputProperties(n.name());
++    std::vector<std::vector<std::unique_ptr<DimExpr>>> list_exprs(outs.size());
++    for (int out_idx = 0; out_idx < static_cast<int>(outs.size()); ++out_idx) {
++      const auto& tp = outs[out_idx];
++      const TensorShapeProto& shp = tp.shape();
++
++      if (shp.unknown_rank()) continue;
++      std::vector<std::unique_ptr<DimExpr>> exprs;
++      for (int d = 0; d < shp.dim_size(); ++d) {
++        const auto& dim = shp.dim(d);
++
++        const ExpressionProto& expr = dim.expr();
++        if (expr.node_type_case() == ExpressionProto::NODE_TYPE_NOT_SET)
++          continue;
++
++        VLOG(1) << "Node " << n.name() << " has expression "
++                << ExprProtoToString(expr);
++
++        auto ex = ExprFromProto(expr);
++        exprs.push_back(std::move(ex));
++
++        ++found;
++      }
++      list_exprs[out_idx] = std::move(exprs);
++    }
++    expr_map[n.name()] = std::move(list_exprs);
++
++  }
++
++  VLOG(1) << "[EXPR][GP] === Found " << found
++          << " expressions via GraphProperties ===";
++}
+ 
+ absl::StatusOr<bool> MarkForCompilationPassImpl::Initialize() {
+   TF_RET_CHECK(!initialized_ && !edges_contracted_ && !clusters_created_);
+@@ -721,6 +887,10 @@ absl::StatusOr<bool> MarkForCompilationPassImpl::Initialize() {
+   if (debug_options_.annotate_cluster_id) {
+     TF_RETURN_IF_ERROR(AssignAnnotatedClusterIDs());
+   }
++  if (debug_options_.cluster_single_dynamic_dim) {
++    LogExpressionsViaGraphProperties(*graph_);
++    TF_RETURN_IF_ERROR(AssignDimVars());
++  }
+   if (debug_options_.enable_cluster_parallel) {
+     TF_RETURN_IF_ERROR(AssignParallelChains());
+   }
+@@ -1626,6 +1796,56 @@ absl::Status MarkForCompilationPassImpl::AssignAnnotatedClusterIDs(void) {
+   return absl::OkStatus();
+ }
+ 
++absl::Status MarkForCompilationPassImpl::AssignDimVars(void) {
++  for (Node* node : graph_->nodes()) {
++    auto node_name = node->name();
++    Cluster * cluster = GetClusterForNode(node);
++    if (!cluster) continue;
++    for (const tensorflow::Edge* edge : node->in_edges()) {
++      if (edge->IsControlEdge()) {
++          // Skip control edges if you are only interested in data edges
++          continue;
++      }
++
++      const tensorflow::Node* input = edge->src(); // Source node of the edge
++      auto it = expr_map.find(input->name());
++      if (it == expr_map.end()) {
++        VLOG(2) << "No expression found for node " << input->name();
++        continue;
++      }
++
++      auto output_index = edge->src_output(); // Output index of the source node
++      if (output_index >= (it->second).size()) {
++        LOG(INFO) << "Warning: Output index " << output_index << " is out of bounds for node " << input->name();
++        continue;
++      }
++      for (auto& pDim: (it->second)[output_index]) {
++        DimExpr * d= pDim.get();
++        xla::DynExpr * dyn = DimExprToDynExpr(d);
++        auto new_ids = dyn->get_all_ids();
++        for (auto id : new_ids) {
++          cluster->add_dim_var(id);
++          VLOG(2) << "Add dim var " << id << " to cluster of node "<< node_name;
++        }
++      }
++    }
++    // create a for loop for each dim vars in cluster and print each dim var
++    if (VLOG_IS_ON(2)) {
++      if (cluster->dim_vars().empty()) {
++        VLOG(2) << "Cluster of node " << node_name << " has no dim vars.";
++      }
++      else {
++        std::string id_str;
++        for (auto id : cluster->dim_vars()) {
++          id_str += "Dim var " + std::to_string(id) + ", ";
++        }
++        VLOG(2) << "Cluster of node " << node_name << " has dim vars:\n" << id_str;
++      }
++    }
++  }
++  return absl::OkStatus();
++}
++
+ bool MarkForCompilationPassImpl::LogNotContractableAndReturnFalse(
+     Cluster* from, Cluster* to, absl::string_view reason) {
+   VLOG(3) << EdgeContractionFailureMsg(from, to, reason);
+@@ -1852,6 +2072,18 @@ absl::StatusOr<bool> MarkForCompilationPassImpl::TryToContractEdge(
+         from, to, "the two nodes do not have same annotated ids");
+   }
+ 
++  if (debug_options_.cluster_single_dynamic_dim) {
++    if (from->dim_vars().size() > 1 || to->dim_vars().size() > 1) {
++      return LogNotContractableAndReturnFalse(
++        from, to, "the two nodes have multiple dynamic dimensions");
++    }
++    if (from->dim_vars().size() == 1 && to->dim_vars().size() == 1 &&
++        from->dim_vars() != to->dim_vars()) {
++      return LogNotContractableAndReturnFalse(
++        from, to, "the two nodes have different dynamic dimensions");
++    }
++  }
++
+   TF_ASSIGN_OR_RETURN(bool devices_compatible,
+                       AreDevicesCompatible(*from, *to));
+   if (!devices_compatible) {
+@@ -2248,6 +2480,8 @@ absl::Status MarkForCompilationPass::Run(
+   debug_options.dump_graphs = flags->tf_xla_clustering_debug;
+   debug_options.annotate_cluster_id = flags->tf_xla_annotate_cluster_id;
+   debug_options.enable_cluster_parallel = flags->tf_xla_cluster_parallel;
++  debug_options.cluster_single_dynamic_dim =
++      flags->tf_xla_cluster_single_dynamic_dim;  // Updated option name
+ 
+   return MarkForCompilation(options, debug_options);
+ }
+diff --git a/tensorflow/compiler/jit/xla_batch_matcher.cc b/tensorflow/compiler/jit/xla_batch_matcher.cc
+index 088eef41398..3cea1b8a3d1 100644
+--- a/tensorflow/compiler/jit/xla_batch_matcher.cc
++++ b/tensorflow/compiler/jit/xla_batch_matcher.cc
+@@ -5,9 +5,9 @@
+ namespace tensorflow {
+ 
+ XlaBatchMatcher::XlaBatchMatcher() {
+-  const std::string& xla_compile_batch_sizes =
++  const std::string xla_compile_batch_sizes =
+       xla::GetDebugOptionsFromFlags().xla_compile_batch_sizes();
+-  env_str_ = std::getenv(xla_compile_batch_sizes.c_str());
++  env_str_ = xla_compile_batch_sizes.c_str();
+   parse_env_config();
+ }
+ 
+@@ -90,13 +90,13 @@ void XlaBatchMatcher::print_all_batches() {
+ void XlaBatchMatcher::parse_env_config() {
+   // If the env var not set or is empty, filled with the nearest power of two by default
+   if (!env_str_) {
+-    LOG(INFO) << "[XLA_BATCH_WARN] Env var " << "--tf_xla_compile_batch_sizes" <<
++    VLOG(2) << "[XLA_BATCH_WARN] Env var " << "--tf_xla_compile_batch_sizes" <<
+       " not set, filled with the nearest power of two by default";
+     return;
+   }
+ 
+   if (std::string(env_str_).empty()) {
+-    LOG(INFO) << "[XLA_BATCH_WARN] Env var " << "--tf_xla_compile_batch_sizes" <<
++    VLOG(2) << "[XLA_BATCH_WARN] Env var " << "--tf_xla_compile_batch_sizes" <<
+         "is empty, filled with the nearest power of two by default";
+     return;
+   }
+@@ -176,10 +176,10 @@ int64_t XlaBatchMatcher::get_xla_compile_batch(int64_t real_batch) {
+   int64_t selected = find_min_larger_batch(real_batch);
+   if (real_batch != last_batch_ || all_batches_.empty()) {
+     last_batch_ = real_batch;
+-    LOG(INFO) << "[XLA_BATCH_INFO] Real batch: " << real_batch
++    VLOG(2) << "[XLA_BATCH_INFO] Real batch: " << real_batch
+       << " -> Selected compile batch: " << selected;
+   }
+   return selected;
+ }
+ 
+-}  // namespace tensorflow
+\ No newline at end of file
++}  // namespace tensorflow
+diff --git a/tensorflow/compiler/jit/xla_launch_util.cc b/tensorflow/compiler/jit/xla_launch_util.cc
+index a045280b48b..f3a43ae080a 100644
+--- a/tensorflow/compiler/jit/xla_launch_util.cc
++++ b/tensorflow/compiler/jit/xla_launch_util.cc
+@@ -362,7 +362,8 @@ absl::Status XlaComputationLaunchContext::PopulateOutputs(
+     ScopedShapedBuffer output, int missing_ctx_input_prefix,
+     absl::Span<VariableInfo> variable_infos,
+     const xla::HloInputOutputAliasConfig& input_output_alias,
+-    const std::map<int, const Tensor*>& resource_vars) {
++    const std::map<int, const Tensor*>& resource_vars,
++    const xla::ExecutableRunOptions* run_options) {
+   se::Stream* stream =
+       ctx->op_device_context() ? ctx->op_device_context()->stream() : nullptr;
+   Allocator* allocator = ctx->device()->GetAllocator({});
+@@ -439,19 +440,28 @@ absl::Status XlaComputationLaunchContext::PopulateOutputs(
+       TF_RETURN_IF_ERROR(XLAShapeToTensorShape(subshape, &shape));
+       bool has_dynamic = false;
+ 
+-      for(int i = 0 ; i < subshape.expressions().size(); ++i){
+-        auto expr = subshape.expressions(i);
+-        if (expr->is_dynamic()){
++      for(int dim = 0 ; dim < subshape.expressions().size(); ++dim){
++        auto expr = subshape.expressions(dim);
++        if (expr->is_dynamic()) {
+           has_dynamic = true;
+-          BatchSizeResource* bsr = nullptr;
+-          ScopedStepContainer* step_container = ctx->step_container();
+-          TF_RETURN_IF_ERROR(step_container->Lookup<BatchSizeResource>(
+-                        ctx->resource_manager(), BatchSizeResourceName, &bsr));
+-          xla::DynExpr* batch_size = xla::DynExpr::_(bsr->GetBatchSize());
+-          // Just substitute Var(1) for now.
+-          xla::DynExpr* subst_expr = expr->substitute(1, batch_size)->s();
+-          shape.set_dim(i, subst_expr->get_val());
+-          bsr->Unref();
++          VLOG(1) << "Current expression is " << expr;
++          if (run_options) {
++            xla::DynExpr* batch_size = xla::DynExpr::_(run_options->batch_size());
++            xla::DynExpr* subst_expr = expr->substitute(1, batch_size)->s();
++            shape.set_dim(dim, subst_expr->get_val());
++          } else {
++            // TODO: Fallback to BatchSizeResource for now. Remove it later.
++            VLOG(1) << "Warning: Didn't find run_options";
++            BatchSizeResource* bsr = nullptr;
++            ScopedStepContainer* step_container = ctx->step_container();
++            TF_RETURN_IF_ERROR(step_container->Lookup<BatchSizeResource>(
++                          ctx->resource_manager(), BatchSizeResourceName, &bsr));
++            xla::DynExpr* batch_size = xla::DynExpr::_(bsr->GetBatchSize());
++            // Just substitute Var(1) for now.
++            xla::DynExpr* subst_expr = expr->substitute(1, batch_size)->s();
++            shape.set_dim(dim, subst_expr->get_val());
++            bsr->Unref();
++          }
+         }
+       }
+       if (has_dynamic) {
+diff --git a/tensorflow/compiler/jit/xla_launch_util.h b/tensorflow/compiler/jit/xla_launch_util.h
+index 5e5128d515b..a2986c704f5 100644
+--- a/tensorflow/compiler/jit/xla_launch_util.h
++++ b/tensorflow/compiler/jit/xla_launch_util.h
+@@ -29,6 +29,7 @@ limitations under the License.
+ #include "xla/client/local_client.h"
+ #include "xla/pjrt/pjrt_client.h"
+ #include "xla/service/shaped_buffer.h"
++#include "xla/executable_run_options.h"
+ #include "xla/stream_executor/device_memory_allocator.h"
+ #include "tensorflow/core/framework/allocation_description.pb.h"
+ #include "tensorflow/core/framework/tensor.h"
+@@ -208,7 +209,8 @@ class XlaComputationLaunchContext {
+       xla::ScopedShapedBuffer output, int missing_ctx_input_prefix,
+       absl::Span<VariableInfo> variable_infos,
+       const xla::HloInputOutputAliasConfig& input_output_alias,
+-      const std::map<int, const Tensor*>& resource_vars);
++      const std::map<int, const Tensor*>& resource_vars,
++      const xla::ExecutableRunOptions* run_options = nullptr);
+ 
+  private:
+   xla::LocalClient* client_;
+diff --git a/third_party/xla/xla/shape.h b/third_party/xla/xla/shape.h
+index 59e05bbd3d2..17038532b60 100644
+--- a/third_party/xla/xla/shape.h
++++ b/third_party/xla/xla/shape.h
+@@ -51,6 +51,8 @@ class DynExpr {
+   virtual int64_t get_val() const { return -1; }
+   virtual DynExpr* s() = 0; // simplify
+   virtual DynExpr* substitute(int id, DynExpr* v) = 0;
++  virtual std::set<int> get_all_ids() = 0;
++  virtual int64_t solve(int64_t x) = 0;
+ 
+   bool is_dynamic() { return !is_constant(); }
+ 
+@@ -85,6 +87,8 @@ class Constant : public DynExpr {
+   bool is_constant() const override { return true; }
+   int64_t get_val() const override { return value; }
+   DynExpr* substitute(int id, DynExpr* v) { return this; }
++  std::set<int> get_all_ids() { return {}; }
++  int64_t solve(int64_t x) { return -1; }
+   DynExpr* s() override;
+ };
+ 
+@@ -106,6 +110,8 @@ class Variable : public DynExpr {
+   bool is_constant() const override { return false; }
+   int get_id() const { return id; }
+   DynExpr* substitute(int id, DynExpr* v) { return get_id() == id ? v : this;}
++  std::set<int> get_all_ids() { return {get_id()}; }
++  int64_t solve(int64_t x) { return x; }
+   DynExpr* s() override;
+ };
+ 
+@@ -142,6 +148,28 @@ class Add : public DynExpr {
+   DynExpr* substitute(int id, DynExpr* v) {
+     return new Add(lhs->substitute(id, v), rhs->substitute(id, v));
+   }
++
++  std::set<int> get_all_ids() {
++    auto s = lhs->get_all_ids();
++    s.merge(rhs->get_all_ids());
++    return s;
++  }
++
++  int64_t solve(int64_t x) {
++    // Cannot solve if both lhs and rhs are dynamic...
++    if (lhs->is_dynamic() && rhs->is_dynamic()) return -1;
++    if (lhs->get_all_ids().size() == 1) {
++      // (A + c) = x <=> A = x - c => solve A = y with y = x - c
++      return lhs->solve(x - rhs->get_val());
++    }
++    if (rhs->get_all_ids().size() == 1) {
++      // (c + A) = x <=> A = x - c => solve A = y with y = x - c
++      return rhs->solve(x - lhs->get_val());
++    }
++    // No solution
++    return -1;
++  }
++
+   DynExpr* s() override;
+ 
+   ~Add() {
+@@ -184,6 +212,27 @@ class Sub : public DynExpr {
+     return new Sub(lhs->substitute(id, v), rhs->substitute(id, v));
+   }
+ 
++  std::set<int> get_all_ids() {
++    auto s = lhs->get_all_ids();
++    s.merge(rhs->get_all_ids());
++    return s;
++  }
++
++  int64_t solve(int64_t x) {
++    // Cannot solve if both lhs and rhs are dynamic...
++    if (lhs->is_dynamic() && rhs->is_dynamic()) return -1;
++    if (lhs->get_all_ids().size() == 1) {
++      // (A - c) = x <=> A = x + c => solve A = y with y = x + c
++      return lhs->solve(x + rhs->get_val());
++    }
++    if (rhs->get_all_ids().size() == 1) {
++      // (c + A) = x <=> A = x - c => solve A = y with y = x + c
++      return rhs->solve(x + lhs->get_val());
++    }
++    // No solution
++    return -1;
++  }
++
+   DynExpr* s() override;
+ 
+   ~Sub() {
+@@ -226,6 +275,31 @@ class Mul : public DynExpr {
+     return new Mul(lhs->substitute(id, v), rhs->substitute(id, v));
+   }
+ 
++  std::set<int> get_all_ids() {
++    auto s = lhs->get_all_ids();
++    s.merge(rhs->get_all_ids());
++    return s;
++  }
++
++  int64_t solve(int64_t x) {
++    // Cannot solve if both lhs and rhs are dynamic...
++    if (lhs->is_dynamic() && rhs->is_dynamic()) return -1;
++    if (lhs->get_all_ids().size() == 1) {
++      // (A * c) = x <=> A = x / c => solve A = y with y = x / c
++      int64_t c = rhs->get_val();
++      if (x % c != 0) return -1;
++      return lhs->solve(x / c);
++    }
++    if (rhs->get_all_ids().size() == 1) {
++      // (c * A) = x <=> A = x / c => solve A = y with y = x / c
++      int64_t c = lhs->get_val();
++      if (x % c != 0) return -1;
++      return rhs->solve(x / c);
++    }
++    // No solution
++    return -1;
++  }
++
+   DynExpr* s() override;
+ 
+   ~Mul() {
+@@ -270,6 +344,23 @@ class Div : public DynExpr {
+ 
+   DynExpr* s() override;
+ 
++  int64_t solve(int64_t x) {
++    // Cannot solve if both lhs and rhs are dynamic...
++    if (lhs->is_dynamic() && rhs->is_dynamic()) return -1;
++    if (lhs->get_all_ids().size() == 1) {
++      // (A / c) = x <=> A = x * c => solve A = y with y = x * c
++      return lhs->solve(x * rhs->get_val());
++    }
++    if (rhs->get_all_ids().size() == 1) {
++      // (c / A) = x <=> A = c / x => solve A = y with y = c / x
++      int64_t c = lhs->get_val();
++      if (c % x != 0) return -1;
++      return rhs->solve(c / x);
++    }
++    // No solution
++    return -1;
++  }
++
+   ~Div() {
+     delete lhs;
+     delete rhs;
