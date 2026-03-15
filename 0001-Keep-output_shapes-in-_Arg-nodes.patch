@@ -1,0 +1,163 @@
+From 5e9cfeb79a35598c1e618bc68b6506c23abe0b14 Mon Sep 17 00:00:00 2001
+From: Steven Varoumas <steven.varoumas1@huawei.com>
+Date: Sat, 14 Mar 2026 15:18:24 +0000
+Subject: [PATCH 1/2] Keep output_shapes in _Arg nodes
+
+---
+ .../compiler/jit/encapsulate_subgraphs_pass.cc       | 12 +++++++-----
+ tensorflow/compiler/jit/kernels/xla_ops.cc           |  6 +++---
+ tensorflow/compiler/tf2xla/kernels/reshape_op.cc     |  5 +----
+ tensorflow/core/graph/subgraph.cc                    |  9 +++++++--
+ tensorflow/core/kernels/function_ops.cc              |  9 +++++----
+ tensorflow/core/kernels/function_ops.h               |  4 ++--
+ 6 files changed, 25 insertions(+), 20 deletions(-)
+
+diff --git a/tensorflow/compiler/jit/encapsulate_subgraphs_pass.cc b/tensorflow/compiler/jit/encapsulate_subgraphs_pass.cc
+index 1dc719ccea7..5db3dae2968 100644
+--- a/tensorflow/compiler/jit/encapsulate_subgraphs_pass.cc
++++ b/tensorflow/compiler/jit/encapsulate_subgraphs_pass.cc
+@@ -265,8 +265,8 @@ void LogExpressionsViaGraphProperties(const tensorflow::Graph& graph) {
+         if (expr.node_type_case() == ExpressionProto::NODE_TYPE_NOT_SET)
+           continue;
+ 
+-        VLOG(1) << "Node " << n.name() << " has expression "
+-                << ExprProtoToString(expr);
++        VLOG(1) << "Node " << n.name() << " is inferred to have expression "
++                << ExprProtoToString(expr) << " on dimension #" << d;
+ 
+         auto ex = ExprFromProto(expr);
+         exprs.push_back(std::move(ex));
+@@ -680,14 +680,16 @@ absl::Status Encapsulator::Subgraph::RecordArg(
+         ExpressionProto* eproto = tsp->add_expressions();
+         ExprToProto(ee, eproto);
+       }
+-        builder.Attr("_output_shapes", {*tsp});
++      VLOG(1) << "Adding following output shapes for node " << src_node->name()
++              << " : " << tsp->DebugString();
++      builder.Attr("_output_shapes", {*tsp});
+     } else {
+       // if cluster argument is the real argument.
+-      auto build_attr = attrs.FindByString("_is_batch");
++      auto build_attr = attrs.FindByString("_dynamic_dim");
+       if (build_attr) {
+         VLOG(1) << "Found Dynamic dimension in " << src_node->name() << ":"
+                 << src_slot;
+-          builder.Attr("_dynamic_dim", 0);
++        builder.Attr("_dynamic_dim", *build_attr);
+       }
+     }
+     absl::Status s = builder.Finalize(&arg_def);
+diff --git a/tensorflow/compiler/jit/kernels/xla_ops.cc b/tensorflow/compiler/jit/kernels/xla_ops.cc
+index 01f16c622e9..a5d3b6afdb1 100644
+--- a/tensorflow/compiler/jit/kernels/xla_ops.cc
++++ b/tensorflow/compiler/jit/kernels/xla_ops.cc
+@@ -497,9 +497,9 @@ absl::Status CompileToLocalExecutable(
+ 
+   MarkForCompilationPassFlags* flags = GetMarkForCompilationPassFlags();
+   if (flags->tf_xla_enable_dynamic_sizes) {
+-    // Rewriting the argument with the magic number if they have dynamic
+-    // dimension, detecting dynamic dimension via _is_batch attr in the
+-    // argument.
++    // Rewriting the argument with expressions if they have dynamic
++    // dimension, detecting dynamic dimension via either _dynamic_dim or
++    // _output_shapes attr in the argument.
+     std::vector<XlaCompiler::Argument> norm_args(args.begin(), args.end());
+     int64_t filled_batch = 0;
+     int64_t old_batch = 0;
+diff --git a/tensorflow/compiler/tf2xla/kernels/reshape_op.cc b/tensorflow/compiler/tf2xla/kernels/reshape_op.cc
+index 81646061c49..26225ee0b21 100644
+--- a/tensorflow/compiler/tf2xla/kernels/reshape_op.cc
++++ b/tensorflow/compiler/tf2xla/kernels/reshape_op.cc
+@@ -170,10 +170,7 @@ class ReshapeOp : public XlaOpKernel {
+       shape.set_expression(
+           unknown_index, missing_expr->s());
+     }
+-    if(shape.num_elements() != input_shape.num_elements()){
+-      LOG(INFO) << "ERROR SHAPE IS " << shape;
+-      LOG(INFO) << "ERROR INPUT IS " << input_shape;
+-    }
++
+     OP_REQUIRES(ctx, shape.num_elements() == input_shape.num_elements(),
+                 errors::InvalidArgument("Input to reshape is a tensor with ",
+                                         input_shape.num_elements(),
+diff --git a/tensorflow/core/graph/subgraph.cc b/tensorflow/core/graph/subgraph.cc
+index 0d66e1f868c..d1616e23965 100644
+--- a/tensorflow/core/graph/subgraph.cc
++++ b/tensorflow/core/graph/subgraph.cc
+@@ -84,9 +84,14 @@ absl::Status FeedInputs(
+     const AttrValue* shape_attr = node_attrs.FindByString("_output_shapes");
+     if (shape_attr && shape_attr->has_list()) {
+       const TensorShapeProto& shape = shape_attr->list().shape(0);
+-      if (shape.dim_size() >= 1 && shape.dim(0).size() == -1) {
+-        feed_node->AddAttr("_is_batch", true);
++      for (int i = 0; i < shape.dim_size(); ++i) {
++        if (shape.dim(i).size() == -1) {
++          feed_node->AddAttr("_dynamic_dim", i);
++          break;
++        }
+       }
++      // Keep _output_shapes for further runs of shape inference
++      feed_node->AddAttr("_output_shapes", *shape_attr);
+     }
+     // Update name_index
+     (*name_index)[feed_node->name()] = feed_node;
+diff --git a/tensorflow/core/kernels/function_ops.cc b/tensorflow/core/kernels/function_ops.cc
+index eec275448c5..7f131e3c23e 100644
+--- a/tensorflow/core/kernels/function_ops.cc
++++ b/tensorflow/core/kernels/function_ops.cc
+@@ -44,9 +44,9 @@ ArgOp::ArgOp(OpKernelConstruction* ctx) : OpKernel(ctx) {
+   OP_REQUIRES_OK(ctx, ctx->GetAttr("T", &dtype_));
+   OP_REQUIRES_OK(ctx, ctx->GetAttr("index", &index_));
+ 
+-  Status s = ctx->GetAttr("_is_batch", &is_batch_);
++  Status s = ctx->GetAttr("_dynamic_dim", &dynamic_dim_);
+   if (IsNotFound(s)) {
+-    is_batch_ = false;
++    dynamic_dim_ = -1;
+   } else {
+     OP_REQUIRES_OK(ctx, s);
+   }
+@@ -78,7 +78,7 @@ void ArgOp::Compute(OpKernelContext* ctx) {
+     OP_REQUIRES_OK(ctx, validate_type(*val));
+     ctx->set_output(0, *val);
+   }
+-  if (is_batch_) {
++  if (dynamic_dim_ >= 0) {
+     BatchSizeResource* bsr = nullptr;
+     ScopedStepContainer* step_container = ctx->step_container();
+ 
+@@ -89,7 +89,8 @@ void ArgOp::Compute(OpKernelContext* ctx) {
+                               return OkStatus();
+                             }));
+ 
+-    const int64_t batch_size = val->dim_size(0);
++    const int64_t batch_size = val->dim_size(dynamic_dim_);
++    VLOG(1) << "Found batch_size in dimension #" << dynamic_dim_;
+     if (bsr->GetBatchSize() == 0) {
+       bsr->SetBatchSize(batch_size);
+       VLOG(1) << "Set batch_size from 0 to " << batch_size
+diff --git a/tensorflow/core/kernels/function_ops.h b/tensorflow/core/kernels/function_ops.h
+index c9e8fdcd894..fed05ead200 100644
+--- a/tensorflow/core/kernels/function_ops.h
++++ b/tensorflow/core/kernels/function_ops.h
+@@ -38,7 +38,7 @@ class ArgOp : public OpKernel {
+  private:
+   int index_;
+   DataType dtype_;
+-  bool is_batch_;
++  int dynamic_dim_;
+ 
+   ArgOp(const ArgOp&) = delete;
+   void operator=(const ArgOp&) = delete;
+@@ -55,7 +55,7 @@ class RetvalOp : public OpKernel {
+  private:
+   int index_;
+   DataType dtype_;
+-  bool is_batch_;
++  int dynamic_dim_;
+ 
+   RetvalOp(const RetvalOp&) = delete;
+   void operator=(const RetvalOp&) = delete;
+-- 
+2.28.0.windows.1
+

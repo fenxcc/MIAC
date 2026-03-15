@@ -1,0 +1,31 @@
+From e244f9e46a37c4cd549bef9e35518eb7b9ba4205 Mon Sep 17 00:00:00 2001
+From: "Jinyun (Joey) Ye" <jinyunye@huawei.com>
+Date: Sun, 15 Mar 2026 12:51:58 +0000
+Subject: [PATCH 2/2] Exclude node whose input is unranked from cluster
+
+---
+ tensorflow/compiler/jit/mark_for_compilation_pass.cc | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/tensorflow/compiler/jit/mark_for_compilation_pass.cc b/tensorflow/compiler/jit/mark_for_compilation_pass.cc
+index 82b920e9b14..ab11a1dabcf 100644
+--- a/tensorflow/compiler/jit/mark_for_compilation_pass.cc
++++ b/tensorflow/compiler/jit/mark_for_compilation_pass.cc
+@@ -820,8 +820,13 @@ void LogExpressionsViaGraphProperties(const tensorflow::Graph& graph) {
+       const auto& tp = outs[out_idx];
+       const TensorShapeProto& shp = tp.shape();
+ 
+-      if (shp.unknown_rank()) continue;
+       std::vector<std::unique_ptr<DimExpr>> exprs;
++      if (shp.unknown_rank()) {
++        // Add two dummy variables to represent the unknown rank
++        exprs.push_back(std::make_unique<Variable>(-888));
++        exprs.push_back(std::make_unique<Variable>(-889));
++      }
++
+       for (int d = 0; d < shp.dim_size(); ++d) {
+         const auto& dim = shp.dim(d);
+ 
+-- 
+2.28.0.windows.1
+
