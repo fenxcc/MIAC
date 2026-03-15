@@ -1,0 +1,32 @@
+From 5c92dcfaeed715c66198f0e5e0b13ec42f667d86 Mon Sep 17 00:00:00 2001
+From: fengxiao-cui <cuixiaofeng1@huawei.com>
+Date: Sun, 15 Mar 2026 17:21:13 +0800
+Subject: [PATCH] cluster log dump
+
+---
+ tensorflow/compiler/jit/mark_for_compilation_pass.cc | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/tensorflow/compiler/jit/mark_for_compilation_pass.cc b/tensorflow/compiler/jit/mark_for_compilation_pass.cc
+index 82b920e9b14..720c5fa1143 100644
+--- a/tensorflow/compiler/jit/mark_for_compilation_pass.cc
++++ b/tensorflow/compiler/jit/mark_for_compilation_pass.cc
+@@ -2074,11 +2074,15 @@ absl::StatusOr<bool> MarkForCompilationPassImpl::TryToContractEdge(
+ 
+   if (debug_options_.cluster_single_dynamic_dim) {
+     if (from->dim_vars().size() > 1 || to->dim_vars().size() > 1) {
++      LOG(INFO) << "the two nodes have multiple dynamic dimensions, not contractable" << from->DebugString() << " has dim vars: " << from->dim_vars().size();
++      LOG(INFO) << "the two nodes have multiple dynamic dimensions, not contractable" << to->DebugString() << " has dim vars: " << to->dim_vars().size(); 
+       return LogNotContractableAndReturnFalse(
+         from, to, "the two nodes have multiple dynamic dimensions");
+     }
+     if (from->dim_vars().size() == 1 && to->dim_vars().size() == 1 &&
+         from->dim_vars() != to->dim_vars()) {
++          LOG(INFO) << "the two nodes have different dynamic dimensions, not contractable" << from->DebugString() << " has dim vars: " << from->dim_vars().size() << " with id: " << (from->dim_vars().empty() ? -1 : *from->dim_vars().begin());
++          LOG(INFO) << "the two nodes have different dynamic dimensions, not contractable" << to->DebugString() << " has dim vars: " << to->dim_vars().size() << " with id: " << (to->dim_vars().empty() ? -1 : *to->dim_vars().begin());
+       return LogNotContractableAndReturnFalse(
+         from, to, "the two nodes have different dynamic dimensions");
+     }
+-- 
+2.28.0.windows.1
+

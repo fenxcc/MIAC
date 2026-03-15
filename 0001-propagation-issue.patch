@@ -1,0 +1,75 @@
+From 258b6118d416d4e93c39eb8f387118afa0e286f9 Mon Sep 17 00:00:00 2001
+From: Utku Saglam <utku.saglam@h-partners.com>
+Date: Sat, 14 Mar 2026 23:23:42 +0800
+Subject: [PATCH] propagation issue
+
+---
+ .../core/grappler/costs/graph_properties.cc   | 46 +++++++++++--------
+ 1 file changed, 28 insertions(+), 18 deletions(-)
+
+diff --git a/tensorflow/core/grappler/costs/graph_properties.cc b/tensorflow/core/grappler/costs/graph_properties.cc
+index 4e7a940ecfb..c919f72d94f 100644
+--- a/tensorflow/core/grappler/costs/graph_properties.cc
++++ b/tensorflow/core/grappler/costs/graph_properties.cc
+@@ -1997,30 +1997,40 @@ class SymbolicShapeRefiner {
+       ShapeHandle s = ic->output(out);
+ 
+       if (!ic->RankKnown(s)) {
++        bool recovered_rank = false;
+         auto it = node->attr().find("_output_shapes");
+-        if (it == node->attr().end() || out >= it->second.list().shape_size()) {
+-          VLOG(1) << "RANK still unknown. " << node->name();
+-          continue;
++        if (it != node->attr().end() && out < it->second.list().shape_size()) {
++          const TensorShapeProto& proto = it->second.list().shape(out);
++          if (!proto.unknown_rank()) {
++            std::vector<DimensionHandle> dims;
++            dims.reserve(proto.dim_size());
++
++            for (int d = 0; d < proto.dim_size(); ++d) {
++              int64_t size = proto.dim(d).size();
++              if (size >= 0) {
++                dims.push_back(ic->MakeDim(size));
++              } else {
++                dims.push_back(GetUnknownOutputDim(node, out, d));
++              }
++            }
++            s = ic->MakeShape(dims);
++            ic->set_output(out, s);
++            recovered_rank = true;
++          }
+         }
+ 
+-        const TensorShapeProto& proto = it->second.list().shape(out);
+-        if (proto.unknown_rank()) {
+-          continue;
++        if (!recovered_rank && node->op() == "_Arg") {
++          DimensionHandle d0 = GetUnknownOutputDim(node, out, /*dim_id=*/0);
++          ShapeHandle vec = ic->MakeShape({d0});
++          ic->set_output(out, vec);
++          s = vec;
++          recovered_rank = true;
+         }
+ 
+-        std::vector<DimensionHandle> dims;
+-        dims.reserve(proto.dim_size());
+-
+-        for (int d = 0; d < proto.dim_size(); ++d) {
+-          int64_t size = proto.dim(d).size();
+-          if (size >= 0) {
+-            dims.push_back(ic->MakeDim(size));
+-          } else {
+-            dims.push_back(GetUnknownOutputDim(node, out, d));
+-          }
++        if (!recovered_rank) {
++          VLOG(1) << "RANK still unknown. " << node->name();
++          continue;
+         }
+-        s = ic->MakeShape(dims);
+-        ic->set_output(out, s);
+       }
+ 
+       if (!ic->RankKnown(s)) {
+-- 
+2.28.0.windows.1
+
