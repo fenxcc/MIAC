@@ -1,0 +1,25 @@
+From b8852b4934bc3f4d6e7818c450717fbe20255f65 Mon Sep 17 00:00:00 2001
+From: Utku Saglam <utku.saglam@h-partners.com>
+Date: Sun, 15 Mar 2026 22:25:48 +0800
+Subject: [PATCH 3/3] typo
+
+---
+ tensorflow/core/grappler/costs/graph_properties.cc | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tensorflow/core/grappler/costs/graph_properties.cc b/tensorflow/core/grappler/costs/graph_properties.cc
+index 717b1f4a379..f437f892c07 100644
+--- a/tensorflow/core/grappler/costs/graph_properties.cc
++++ b/tensorflow/core/grappler/costs/graph_properties.cc
+@@ -2000,7 +2000,7 @@ class SymbolicShapeRefiner {
+         bool recovered_rank = false;
+         auto it = node->attr().find("_output_shapes");
+         if(it != node->attr().end() && out < it->second.list().shape_size()){
+-          it = node->attr().find("shapes");
++          it = node->attr().find("shape");
+         }
+         if (it != node->attr().end() && out < it->second.list().shape_size()) {
+           const TensorShapeProto& proto = it->second.list().shape(out);
+-- 
+2.28.0.windows.1
+
