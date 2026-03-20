@@ -1,0 +1,130 @@
+From 9de5a4b9bea39ad6aa9005a8c743dada7012599f Mon Sep 17 00:00:00 2001
+From: fenxcc <cuixiaofeng1@huawei.com>
+Date: Fri, 20 Mar 2026 15:03:53 +0800
+Subject: [PATCH] Add tf_xla_exclude_cluster_ids to exclude special clusters
+
+---
+ tensorflow/compiler/jit/flags.cc              |  5 +++
+ tensorflow/compiler/jit/flags.h               |  3 ++
+ .../compiler/jit/mark_for_compilation_pass.cc | 33 ++++++++++++++++++-
+ 3 files changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/tensorflow/compiler/jit/flags.cc b/tensorflow/compiler/jit/flags.cc
+index 2ca5b09ff99..3259c014071 100644
+--- a/tensorflow/compiler/jit/flags.cc
++++ b/tensorflow/compiler/jit/flags.cc
+@@ -114,6 +114,10 @@ void AppendMarkForCompilationPassFlagsInternal(std::vector<Flag>* flag_list) {
+            "Operators whose name starting with .cluster.{id} will likely"
+            "to be clustered together if the ids are the same number. "
+            ".cluster.none will not be clustered with those having numbered id"),
++     Flag("tf_xla_exclude_cluster_ids",
++           &mark_for_compilation_flags->tf_xla_exclude_cluster_ids,
++           "Comma-separated list of cluster IDs to exclude from XLA "
++           "auto-clustering."),
+       Flag("tf_xla_cluster_single_dynamic_dim",
+            &mark_for_compilation_flags->tf_xla_cluster_single_dynamic_dim,
+            "Only allow clustering of a single dynamic dimension."),
+@@ -253,6 +257,7 @@ void AllocateAndParseFlags() {
+   mark_for_compilation_flags->tf_xla_max_cluster_size =
+       std::numeric_limits<int32>::max();
+   mark_for_compilation_flags->tf_xla_annotate_cluster_id = false;
++  mark_for_compilation_flags->tf_xla_exclude_cluster_ids = "";
+   mark_for_compilation_flags->tf_xla_cluster_single_dynamic_dim = false;
+   mark_for_compilation_flags->tf_xla_cluster_parallel = false;
+   mark_for_compilation_flags->tf_xla_clustering_debug = false;
+diff --git a/tensorflow/compiler/jit/flags.h b/tensorflow/compiler/jit/flags.h
+index 93fdc016860..22ec85fa7c6 100644
+--- a/tensorflow/compiler/jit/flags.h
++++ b/tensorflow/compiler/jit/flags.h
+@@ -65,6 +65,9 @@ struct MarkForCompilationPassFlags {
+   // Enable operator name to influence clustering decision
+   bool tf_xla_annotate_cluster_id;
+ 
++  // Allow excluding clusters by their annotated id.
++  string tf_xla_exclude_cluster_ids;
++
+   // Split parallel compute subgraph info different clusters
+   bool tf_xla_cluster_parallel;
+ 
+diff --git a/tensorflow/compiler/jit/mark_for_compilation_pass.cc b/tensorflow/compiler/jit/mark_for_compilation_pass.cc
+index ba3925d1956..3bea847ee80 100644
+--- a/tensorflow/compiler/jit/mark_for_compilation_pass.cc
++++ b/tensorflow/compiler/jit/mark_for_compilation_pass.cc
+@@ -37,6 +37,8 @@ limitations under the License.
+ #include "absl/container/flat_hash_set.h"
+ #include "absl/status/statusor.h"
+ #include "absl/strings/str_join.h"
++#include "absl/strings/str_split.h"
++#include "absl/strings/strip.h"
+ #include "tensorflow/compiler/jit/compilability_check_util.h"
+ #include "tensorflow/compiler/jit/deadness_analysis.h"
+ #include "tensorflow/compiler/jit/defs.h"
+@@ -137,6 +139,10 @@ class MarkForCompilationPassImpl {
+     bool enable_cluster_parallel;
+ 
+     bool cluster_single_dynamic_dim;  // New flag to control single dynamic dim clustering
++
++    // Comma-separated list of annotated cluster IDs to exclude from marking as
++    // XLA clusters. Empty => disabled.
++    absl::flat_hash_set<int> exclude_cluster_ids;
+   };
+ 
+   MarkForCompilationPassImpl(DebugOptions debug_options, Graph* graph,
+@@ -1229,6 +1235,13 @@ absl::Status MarkForCompilationPassImpl::CreateClusters() {
+   //   candidates).
+   for (Node* n : compilation_candidates_) {
+     Cluster* cluster = GetClusterForNode(n);
++
++    if (cluster && !debug_options_.exclude_cluster_ids.empty() &&
++        debug_options_.exclude_cluster_ids.contains(cluster->annotated_id())) {
++      VLOG(1) << "Excluding cluster annotated_id=" << cluster->annotated_id()
++              << " (node " << n->name() << ") from XLA auto-clustering";
++      continue;
++    }
+     TF_ASSIGN_OR_RETURN(bool should_compile_cluster,
+                         ShouldCompileCluster(*cluster));
+     if (!should_compile_cluster || declustered_nodes_.contains(n)) {
+@@ -1472,6 +1485,21 @@ absl::StatusOr<bool> IsIdentityDrivingConstsInLoop(Node* node) {
+   return true;
+ }
+ 
++static absl::flat_hash_set<int> ParseClusterIdList(absl::string_view s) {
++  absl::flat_hash_set<int> out;
++  for (absl::string_view tok : absl::StrSplit(s, ',', absl::SkipEmpty())) {
++    tok = absl::StripAsciiWhitespace(tok);
++    if (tok.empty()) continue;
++    int id = 0;
++    if (absl::SimpleAtoi(tok, &id)) {
++      out.insert(id);
++    } else {
++      VLOG(1) << "Invalid exclude cluster id token: '" << tok << "'";
++    }
++  }
++  return out;
++}
++
+ absl::flat_hash_set<string> CreateClusterExcludeList() {
+   MarkForCompilationPassFlags* flags = GetMarkForCompilationPassFlags();
+   absl::flat_hash_set<string> excludelist;
+@@ -2502,7 +2530,8 @@ absl::Status MarkForCompilationPass::Run(
+   debug_options.enable_cluster_parallel = flags->tf_xla_cluster_parallel;
+   debug_options.cluster_single_dynamic_dim =
+       flags->tf_xla_cluster_single_dynamic_dim;  // Updated option name
+-
++  debug_options.exclude_cluster_ids =
++      ParseClusterIdList(flags->tf_xla_exclude_cluster_ids);
+   return MarkForCompilation(options, debug_options);
+ }
+ 
+@@ -2523,6 +2552,8 @@ absl::Status MarkForCompilationPass::RunForTest(
+   debug_options.fuel = GetPointerToFuel(flags->tf_xla_clustering_fuel);
+   debug_options.dump_graphs = flags->tf_xla_clustering_debug;
+   debug_options.annotate_cluster_id = flags->tf_xla_annotate_cluster_id;
++  debug_options.exclude_cluster_ids =
++      ParseClusterIdList(flags->tf_xla_exclude_cluster_ids);
+ 
+   return MarkForCompilation(options, debug_options);
+ }
+-- 
+2.28.0.windows.1
+
