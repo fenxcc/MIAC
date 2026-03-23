@@ -1,0 +1,3514 @@
+diff --git a/tensorflow/compiler/jit/encapsulate_subgraphs_pass.cc b/tensorflow/compiler/jit/encapsulate_subgraphs_pass.cc
+index 31f3246f4b1..f1b81fd8e52 100644
+--- a/tensorflow/compiler/jit/encapsulate_subgraphs_pass.cc
++++ b/tensorflow/compiler/jit/encapsulate_subgraphs_pass.cc
+@@ -26,6 +26,7 @@ limitations under the License.
+ #include "absl/strings/match.h"
+ #include "absl/strings/str_cat.h"
+ #include "absl/types/optional.h"
++#include "tensorflow/compiler/jit/encapsulate_util.h"
+ #include "tensorflow/compiler/jit/flags.h"
+ #include "tensorflow/compiler/jit/mark_for_compilation_pass.h"
+ #include "tensorflow/compiler/jit/shape_inference_helpers.h"
+@@ -55,8 +56,6 @@ limitations under the License.
+ #include "tensorflow/core/util/device_name_utils.h"
+ #include "tensorflow/core/util/dump_graph.h"
+ #include "tensorflow/core/framework/tensor_shape.pb.h"
+-#include "tensorflow/core/grappler/costs/graph_properties.h"
+-#include "tensorflow/core/grappler/grappler_item.h"
+ namespace tensorflow {
+ 
+ static const absl::flat_hash_set<absl::string_view> kFailingOps = {
+@@ -145,145 +144,6 @@ std::string ExprProtoToString(const ExpressionProto& e) {
+   }
+ }
+ 
+-// node mapping to multiple vectors of expressions (one for each output in
+-// order)
+-std::map<std::string, std::vector<std::vector<std::unique_ptr<DimExpr>>>>
+-    expr_map;
+-
+-std::unique_ptr<DimExpr> ExprFromProto(const ExpressionProto& proto) {
+-  switch (proto.node_type_case()) {
+-    case ExpressionProto::kConstantValue:
+-      return DimExpr::Cons(proto.constant_value());
+-    case ExpressionProto::kVariableId:
+-      return DimExpr::Var(proto.variable_id());
+-    case ExpressionProto::kAddNode: {
+-      auto lhs = ExprFromProto(proto.add_node().lhs());
+-      auto rhs = ExprFromProto(proto.add_node().rhs());
+-      // Note: These are owning pointers, but ExprAdd takes raw pointers.
+-      // The caller must manage lifetime appropriately.
+-      return std::make_unique<ExprAdd>(lhs.release(), rhs.release());
+-    }
+-    case ExpressionProto::kSubNode: {
+-      auto lhs = ExprFromProto(proto.sub_node().lhs());
+-      auto rhs = ExprFromProto(proto.sub_node().rhs());
+-      return std::make_unique<ExprSub>(lhs.release(), rhs.release());
+-    }
+-    case ExpressionProto::kMulNode: {
+-      auto lhs = ExprFromProto(proto.mul_node().lhs());
+-      auto rhs = ExprFromProto(proto.mul_node().rhs());
+-      return std::make_unique<ExprMul>(lhs.release(), rhs.release());
+-    }
+-    case ExpressionProto::kDivNode: {
+-      auto lhs = ExprFromProto(proto.div_node().lhs());
+-      auto rhs = ExprFromProto(proto.div_node().rhs());
+-      return std::make_unique<ExprDiv>(lhs.release(), rhs.release());
+-    }
+-    case ExpressionProto::NODE_TYPE_NOT_SET:
+-    default:
+-      return nullptr;
+-  }
+-}
+-
+-static xla::DynExpr* DimExprToDynExpr(const DimExpr* e) {
+-  switch (e->kind()) {
+-    case DimExpr::Kind::kConstant: {
+-      auto* ac = static_cast<const Constant*>(e);
+-      return xla::DynExpr::_(ac->value());
+-    }
+-    case DimExpr::Kind::kVariable: {
+-      auto* av = static_cast<const Variable*>(e);
+-      return xla::DynExpr::V(1);  // Use 1 all the time for now
+-    }
+-    case DimExpr::Kind::kAdd: {
+-      auto* ee = static_cast<const ExprAdd*>(e);
+-      return *DimExprToDynExpr(ee->lhs()) + *DimExprToDynExpr(ee->rhs());
+-    }
+-    case DimExpr::Kind::kSub: {
+-      auto* ee = static_cast<const ExprSub*>(e);
+-      return *DimExprToDynExpr(ee->lhs()) - *DimExprToDynExpr(ee->rhs());
+-    }
+-    case DimExpr::Kind::kMul: {
+-      auto* ee = static_cast<const ExprMul*>(e);
+-      return *DimExprToDynExpr(ee->lhs()) * *DimExprToDynExpr(ee->rhs());
+-    }
+-    case DimExpr::Kind::kDiv: {
+-      auto* ee = static_cast<const ExprDiv*>(e);
+-      return *DimExprToDynExpr(ee->lhs()) / *DimExprToDynExpr(ee->rhs());
+-    }
+-  }
+-  return nullptr;
+-}
+-
+-// Runs Grappler static inference and logs any ExpressionProto found in output
+-// tensor shapes (from GraphProperties, not from _output_shapes attrs).
+-void LogExpressionsViaGraphProperties(const tensorflow::Graph& graph) {
+-  using tensorflow::ExpressionProto;
+-  using tensorflow::GraphDef;
+-  using tensorflow::NodeDef;
+-  using tensorflow::TensorShapeProto;
+-  using tensorflow::grappler::GraphProperties;
+-  using tensorflow::grappler::GrapplerItem;
+-
+-  GraphDef graph_def;
+-  graph.ToGraphDef(&graph_def);
+-
+-  GrapplerItem item;
+-  item.id = "mark_for_compilation_pass_expr_dump";
+-  item.graph = graph_def;
+-
+-  GraphProperties props(item);
+-
+-  absl::Status st = props.InferStatically(
+-      /*assume_valid_feeds=*/false,
+-      /*aggressive_shape_inference=*/false,
+-      /*include_input_tensor_values=*/false,
+-      /*include_output_tensor_values=*/false);
+-
+-  if (!st.ok()) {
+-    LOG(ERROR) << "[EXPR][GP] InferStatically failed: " << st.message();
+-    return;
+-  }
+-
+-  int found = 0;
+-  VLOG(1) << "[EXPR][GP] === GraphProperties output expr dump ===";
+-
+-
+-  for (const NodeDef& n : graph_def.node()) {
+-    if (!props.HasOutputProperties(n.name())) continue;
+-    const auto& outs = props.GetOutputProperties(n.name());
+-    std::vector<std::vector<std::unique_ptr<DimExpr>>> list_exprs(outs.size());
+-    for (int out_idx = 0; out_idx < static_cast<int>(outs.size()); ++out_idx) {
+-      const auto& tp = outs[out_idx];
+-      const TensorShapeProto& shp = tp.shape();
+-
+-      std::vector<std::unique_ptr<DimExpr>> exprs;
+-      for (int d = 0; d < shp.dim_size(); ++d) {
+-        const auto& dim = shp.dim(d);
+-
+-        const ExpressionProto& expr = dim.expr();
+-        if (expr.node_type_case() == ExpressionProto::NODE_TYPE_NOT_SET)
+-          continue;
+-
+-        VLOG(1) << "Node " << n.name() << " is inferred to have expression "
+-                << ExprProtoToString(expr) << " on dimension #" << d;
+-
+-        auto ex = ExprFromProto(expr);
+-        exprs.push_back(std::move(ex));
+-
+-        ++found;
+-      }
+-      if (shp.dim_size() == 0 && shp.unknown_rank()) continue;
+-      list_exprs[out_idx] = std::move(exprs);
+-    }
+-    expr_map[n.name()] = std::move(list_exprs);
+-
+-  }
+-
+-  VLOG(1) << "[EXPR][GP] === Found " << found
+-          << " expressions via GraphProperties ===";
+-}
+-
+-
+ struct OutputInputTensorPairHasher {
+   uint64 operator()(std::pair<OutputTensor, InputTensor> const& s) const {
+     return Hash64Combine(OutputTensor::Hash()(s.first),
+@@ -539,6 +399,19 @@ class Encapsulator {
+ 
+ namespace {
+ 
++bool BuildOutputShapeProto(const Node& node, int output_slot,
++                           TensorShapeProto* proto) {
++  AttrSlice attrs = node.attrs();
++  auto shape_attr =
++      attrs.FindByString(kXlaInferredOutputTensorShapesAttrName);
++  if (shape_attr == nullptr || !shape_attr->has_list() ||
++      shape_attr->list().shape_size() <= output_slot) {
++    return false;
++  }
++  *proto = shape_attr->list().shape(output_slot);
++  return true;
++}
++
+ // Return in 'sorted' a topological sort of clusters according to the
+ // dependencies encoded in ancestors. clusters is the list of all clusters
+ // including clusters that are not present in the ancestors map. has_successors
+@@ -666,23 +539,12 @@ absl::Status Encapsulator::Subgraph::RecordArg(
+     builder.Attr("T", dtype);
+     builder.Attr("index", arg_index);
+     AttrSlice attrs = src_node->attrs();
+-    auto shape_attr = attrs.FindByString("_output_shapes");
+-    if (shape_attr && shape_attr->has_list()) {
+-      AttrValue mutable_shape_attr = *shape_attr;
+-      const TensorShapeProto& shape = shape_attr->list().shape(src_slot);
+-      TensorShapeProto* tsp =
+-          mutable_shape_attr.mutable_list()->mutable_shape(src_slot);
+-      std::vector<std::unique_ptr<DimExpr>> expressions =
+-          std::move(expr_map[src_node->name()][src_slot]);
+-
+-      for (int i = 0; i < expressions.size(); i++) {
+-        auto ee = DimExprToDynExpr(std::move(expressions[i]).get())->s();
+-        ExpressionProto* eproto = tsp->add_expressions();
+-        ExprToProto(ee, eproto);
+-      }
++    TensorShapeProto output_shape_proto;
++    if (BuildOutputShapeProto(*src_node, src_slot, &output_shape_proto)) {
+       VLOG(1) << "Adding following output shapes for node " << src_node->name()
+-              << " : " << tsp->DebugString();
+-      builder.Attr("_output_shapes", {*tsp});
++              << " : " << output_shape_proto.DebugString();
++      builder.Attr("_output_shapes", {output_shape_proto});
++      builder.Attr(kXlaInferredOutputShapesAttrName, {output_shape_proto});
+     } else {
+       // if cluster argument is the real argument.
+       auto build_attr = attrs.FindByString("_dynamic_dim");
+@@ -692,6 +554,10 @@ absl::Status Encapsulator::Subgraph::RecordArg(
+         builder.Attr("_dynamic_dim", *build_attr);
+       }
+     }
++    auto shape_derived_attr = attrs.FindByString(kXlaShapeDerivedAttrName);
++    if (shape_derived_attr) {
++      builder.Attr(kXlaShapeDerivedAttrName, *shape_derived_attr);
++    }
+     absl::Status s = builder.Finalize(&arg_def);
+     if (!s.ok()) return s;
+ 
+@@ -1381,9 +1247,6 @@ absl::Status EncapsulateSubgraphsPass::Run(
+                     options.flib_def);
+   }
+ 
+-  LogExpressionsViaGraphProperties(**options.graph);
+-
+-
+   // TODO(b/195757077): Remove this once there is a better way to disable
+   // GraphOptimizationPasses that are not needed due to MLIR bridge.
+   for (Node* n : (*options.graph)->nodes()) {
+diff --git a/tensorflow/compiler/jit/encapsulate_util.cc b/tensorflow/compiler/jit/encapsulate_util.cc
+index fa94a341bba..e680849a0fb 100644
+--- a/tensorflow/compiler/jit/encapsulate_util.cc
++++ b/tensorflow/compiler/jit/encapsulate_util.cc
+@@ -303,6 +303,11 @@ absl::Status PostprocessControlEdgesBetweenOutsideCompilations(
+ }  // namespace
+ 
+ const char kXlaInferredShapesAttrName[] = "_xla_inferred_shapes";
++const char kXlaInferredOutputTensorShapesAttrName[] =
++    "_xla_inferred_output_tensor_shapes";
++const char kXlaInferredOutputShapesAttrName[] =
++    "_xla_inferred_output_shapes";
++const char kXlaShapeDerivedAttrName[] = "_xla_shape_derived";
+ 
+ const char kXlaConnectedToXlaComputationAttrName[] =
+     "_xla_connected_to_xla_computation";
+diff --git a/tensorflow/compiler/jit/encapsulate_util.h b/tensorflow/compiler/jit/encapsulate_util.h
+index 7c99763c770..f0f0b0570fd 100644
+--- a/tensorflow/compiler/jit/encapsulate_util.h
++++ b/tensorflow/compiler/jit/encapsulate_util.h
+@@ -28,6 +28,19 @@ namespace tensorflow {
+ // a list of PartialTensorShape objects.
+ extern const char kXlaInferredShapesAttrName[];
+ 
++// Attribute marking Grappler-inferred output TensorShapeProtos. Attribute
++// value is a list of TensorShapeProto objects and may include ExpressionProto
++// annotations when available.
++extern const char kXlaInferredOutputTensorShapesAttrName[];
++
++// Attribute carrying inferred output TensorShapeProtos on encapsulated _Arg
++// nodes for XlaCompileOp argument reconstruction.
++extern const char kXlaInferredOutputShapesAttrName[];
++
++// Attribute indicating that a node is shape-derived and worth tracking across
++// JIT boundaries, e.g. Shape and shape-fed Cast.
++extern const char kXlaShapeDerivedAttrName[];
++
+ // Infers output shapes for all nodes in graph `g`. The output shapes will be
+ // stored in node attribute `kXlaInferredShapesAttrName`.
+ //
+diff --git a/tensorflow/compiler/jit/flags.cc b/tensorflow/compiler/jit/flags.cc
+index 2ca5b09ff99..212eca3e031 100644
+--- a/tensorflow/compiler/jit/flags.cc
++++ b/tensorflow/compiler/jit/flags.cc
+@@ -114,9 +114,6 @@ void AppendMarkForCompilationPassFlagsInternal(std::vector<Flag>* flag_list) {
+            "Operators whose name starting with .cluster.{id} will likely"
+            "to be clustered together if the ids are the same number. "
+            ".cluster.none will not be clustered with those having numbered id"),
+-      Flag("tf_xla_cluster_single_dynamic_dim",
+-           &mark_for_compilation_flags->tf_xla_cluster_single_dynamic_dim,
+-           "Only allow clustering of a single dynamic dimension."),
+       Flag("tf_xla_cluster_parallel",
+            &mark_for_compilation_flags->tf_xla_cluster_parallel,
+            "Split parallel compute subgraph info different clusters"),
+@@ -253,7 +250,6 @@ void AllocateAndParseFlags() {
+   mark_for_compilation_flags->tf_xla_max_cluster_size =
+       std::numeric_limits<int32>::max();
+   mark_for_compilation_flags->tf_xla_annotate_cluster_id = false;
+-  mark_for_compilation_flags->tf_xla_cluster_single_dynamic_dim = false;
+   mark_for_compilation_flags->tf_xla_cluster_parallel = false;
+   mark_for_compilation_flags->tf_xla_clustering_debug = false;
+   mark_for_compilation_flags->tf_xla_cpu_global_jit = false;
+diff --git a/tensorflow/compiler/jit/flags.h b/tensorflow/compiler/jit/flags.h
+index 93fdc016860..971dd8a7a38 100644
+--- a/tensorflow/compiler/jit/flags.h
++++ b/tensorflow/compiler/jit/flags.h
+@@ -125,8 +125,6 @@ struct MarkForCompilationPassFlags {
+   // Setting it to -1 disables marking clusters megamorphic.
+   // Setting it to 0 uses the default behaviour of TensorFlow.
+   int64_t tf_xla_threshold_for_megamorphic;
+-
+-  bool tf_xla_cluster_single_dynamic_dim;  // New flag for single dynamic dim clustering
+ };
+ 
+ // Flags associated with XLA Sparse Core.
+diff --git a/tensorflow/compiler/jit/kernels/xla_ops.cc b/tensorflow/compiler/jit/kernels/xla_ops.cc
+index 5155095c162..71b4182c4d6 100644
+--- a/tensorflow/compiler/jit/kernels/xla_ops.cc
++++ b/tensorflow/compiler/jit/kernels/xla_ops.cc
+@@ -42,6 +42,7 @@ limitations under the License.
+ #include "tensorflow/compiler/jit/device_compilation_profiler.h"
+ #include "tensorflow/compiler/jit/device_compiler.h"
+ #include "tensorflow/compiler/jit/encapsulate_subgraphs_pass.h"
++#include "tensorflow/compiler/jit/encapsulate_util.h"
+ #include "tensorflow/compiler/jit/flags.h"
+ #include "tensorflow/compiler/jit/pjrt_compile_util.h"
+ #include "tensorflow/compiler/jit/variable_info.h"
+@@ -71,6 +72,7 @@ limitations under the License.
+ #include "tensorflow/core/framework/op_kernel.h"
+ #include "tensorflow/core/framework/op_requires.h"
+ #include "tensorflow/core/framework/tensor.h"
++#include "tensorflow/core/framework/tensor_util.h"
+ #include "tensorflow/core/framework/types.h"
+ #include "tensorflow/core/framework/types.pb.h"
+ #include "tensorflow/core/lib/monitoring/counter.h"
+@@ -498,8 +500,8 @@ absl::Status CompileToLocalExecutable(
+   MarkForCompilationPassFlags* flags = GetMarkForCompilationPassFlags();
+   if (flags->tf_xla_enable_dynamic_sizes) {
+     // Rewriting the argument with expressions if they have dynamic
+-    // dimension, detecting dynamic dimension via either _dynamic_dim or
+-    // _output_shapes attr in the argument.
++    // dimension, detecting dynamic dimension via either _dynamic_dim or the
++    // inferred-output-shapes attr attached during encapsulation.
+     std::vector<XlaCompiler::Argument> norm_args(args.begin(), args.end());
+     int64_t filled_batch = 0;
+     bool saw_dynamic_dim_value = false;
+@@ -508,10 +510,12 @@ absl::Status CompileToLocalExecutable(
+     int64_t dynamic_dim_value = 0;
+     XlaBatchMatcher* xla_batch_matcher =
+         xla_device_compiler->xla_batch_matcher();
+-    auto record_dynamic_dim_value = [&](int64_t dim_size) {
++    xla::DynExpr* dynamic_dim_expr = nullptr;
++    auto record_dynamic_dim_value = [&](int64_t dim_size, xla::DynExpr* expr) {
+       if (!saw_dynamic_dim_value) {
+         saw_dynamic_dim_value = true;
+         dynamic_dim_value = dim_size;
++        dynamic_dim_expr = expr;
+         return;
+       }
+       if (dynamic_dim_value != dim_size) {
+@@ -527,6 +531,12 @@ absl::Status CompileToLocalExecutable(
+           const std::string& node_name =
+               fdef->signature().input_arg(arg_index).name();
+ 
++          auto shape_derived_attr = attr_map.find(kXlaShapeDerivedAttrName);
++          if (shape_derived_attr != attr_map.end()) {
++            VLOG(1) << "XlaCompileOp retrieved shape-derived marker for arg "
++                    << arg_index << " node=" << node_name;
++          }
++
+           // Special case for _dynamic_dim...
+           auto dyn_dim_attr = attr_map.find("_dynamic_dim");
+           if (dyn_dim_attr != attr_map.end()) {
+@@ -534,7 +544,7 @@ absl::Status CompileToLocalExecutable(
+                 std::get<TensorShape>(norm_args[arg_index].shape);
+             const AttrValue& v = dyn_dim_attr->second;
+             int64_t idx = v.i();
+-            record_dynamic_dim_value(shp.dim_size(idx));
++            record_dynamic_dim_value(shp.dim_size(idx), xla::DynExpr::V(1));
+             if (!filled_batch && xla_batch_matcher) {
+               filled_batch =
+                   xla_batch_matcher->get_xla_compile_batch(shp.dim_size(idx));
+@@ -548,7 +558,7 @@ absl::Status CompileToLocalExecutable(
+             shp.set_expressions(dyn_exprs);
+             continue;
+           }
+-          auto it = attr_map.find("_output_shapes");
++          auto it = attr_map.find(kXlaInferredOutputShapesAttrName);
+           if (it == attr_map.end()) continue;
+ 
+           const TensorShapeProto& proto = it->second.list().shape(0);
+@@ -561,9 +571,21 @@ absl::Status CompileToLocalExecutable(
+               // value and exit loop.
+               auto e = DimExprToDynExpr(ExprFromProto(exp[idx]).get())->s();
+               if (e->is_dynamic()) {
+-                record_dynamic_dim_value(shp.dim_size(idx));
++                int64_t var_value = e->solve(shp.dim_size(idx));
++                if (var_value <= 0) {
++                  LOG(WARNING)
++                      << "Failed to solve dynamic dimension for argument "
++                      << arg_index << " dim " << idx << " with size "
++                      << shp.dim_size(idx)
++                      << "; falling back to original dimension size.";
++                  var_value = shp.dim_size(idx);
++                } else {
++                  VLOG(1) << "Solved dynamic dimension from "
++                          << shp.dim_size(idx) << " to " << var_value;
++                }
++                record_dynamic_dim_value(var_value, e);
+                 filled_batch =
+-                    xla_batch_matcher->get_xla_compile_batch(shp.dim_size(idx));
++                    xla_batch_matcher->get_xla_compile_batch(var_value);
+                 break;
+               }
+             }
+@@ -608,28 +630,46 @@ absl::Status CompileToLocalExecutable(
+       }
+ 
+       if (arg.constant_value.dtype() == DT_INT32) {
+-        const int32 old_value = arg.constant_value.flat<int32>()(0);
+-        // Heuristic: rewrite only scalar constants or shape-like int vectors
+-        // whose leading entry matches the observed runtime batch size.
+-        if (old_value == dynamic_dim_value) {
+-          // Deep-copy before rewrite so the compile-time patch does not mutate
+-          // a Tensor buffer shared with caller-visible inputs.
+-          Tensor scalar_copy(arg.constant_value.dtype(),
+-                             arg.constant_value.shape());
+-          scalar_copy.flat<int32>() = arg.constant_value.flat<int32>();
+-          arg.constant_value = std::move(scalar_copy);
+-          arg.constant_value.flat<int32>()(0) =
+-              static_cast<int32>(filled_batch);
++        auto flat = arg.constant_value.flat<int32>();
++        int rewrite_index = -1;
++        // Heuristic: rewrite only scalar constants or shape-like int vectors.
++        // In practice we expect at most one entry to match the observed
++        // runtime batch size, so rewrite the first matching entry.
++        for (int i = 0; i < arg.constant_value.NumElements(); ++i) {
++          if (flat(i) == dynamic_dim_value) {
++            rewrite_index = i;
++            break;
++          }
++        }
++        if (rewrite_index >= 0) {
++          arg.constant_value = tensor::DeepCopy(arg.constant_value);
++          auto mutable_flat = arg.constant_value.flat<int32>();
++          VLOG(1) << "XlaCompileOp int32 constant arg " << arg_index
++                  << " index " << rewrite_index
++                  << " matches dynamic_dim_value=" << dynamic_dim_value;
++          arg.dynamic_constant_index = rewrite_index;
++          arg.dynamic_constant_expr = dynamic_dim_expr;
++          mutable_flat(rewrite_index) = filled_batch;
+         }
+       } else if (arg.constant_value.dtype() == DT_INT64) {
+-        const int64_t old_value = arg.constant_value.flat<int64_t>()(0);
+-        // Same heuristic for int64 scalar constants.
+-        if (old_value == dynamic_dim_value) {
+-          Tensor scalar_copy(arg.constant_value.dtype(),
+-                             arg.constant_value.shape());
+-          scalar_copy.flat<int64_t>() = arg.constant_value.flat<int64_t>();
+-          arg.constant_value = std::move(scalar_copy);
+-          arg.constant_value.flat<int64_t>()(0) = filled_batch;
++        auto flat = arg.constant_value.flat<int64_t>();
++        int rewrite_index = -1;
++        // Same heuristic for int64 scalar constants or shape-like vectors.
++        for (int i = 0; i < arg.constant_value.NumElements(); ++i) {
++          if (flat(i) == dynamic_dim_value) {
++            rewrite_index = i;
++            break;
++          }
++        }
++        if (rewrite_index >= 0) {
++          arg.constant_value = tensor::DeepCopy(arg.constant_value);
++          auto mutable_flat = arg.constant_value.flat<int64_t>();
++          VLOG(1) << "XlaCompileOp int64 constant arg " << arg_index
++                  << " index " << rewrite_index
++                  << " matches dynamic_dim_value=" << dynamic_dim_value;
++          arg.dynamic_constant_index = rewrite_index;
++          arg.dynamic_constant_expr = dynamic_dim_expr;
++          mutable_flat(rewrite_index) = filled_batch;
+         }
+       }
+     };
+@@ -647,9 +687,14 @@ absl::Status CompileToLocalExecutable(
+           if (e->is_dynamic()) {
+             int old = shp.dim_size(j);
+             old_vars.push_back({i, j, old});
+-            shp.set_dim(j, filled_batch);
+-            // Necessary because set_dim removes the expression:
+-            shp.set_expression(j, e);
++            xla::DynExpr* padded_expr = xla::DynExpr::_(filled_batch);
++            xla::DynExpr* subst_expr = e->substitute(1, padded_expr)->s();
++            int64_t new_dim = subst_expr->get_val();
++            if (new_dim >= 0) {
++              shp.set_dim(j, new_dim);
++              // Necessary because set_dim removes the expression:
++              shp.set_expression(j, e);
++            }
+           }
+         }
+         maybe_rewrite_scalar_constant(i);
+diff --git a/tensorflow/compiler/jit/mark_for_compilation_pass.cc b/tensorflow/compiler/jit/mark_for_compilation_pass.cc
+index 76de9366a6a..5697476068f 100644
+--- a/tensorflow/compiler/jit/mark_for_compilation_pass.cc
++++ b/tensorflow/compiler/jit/mark_for_compilation_pass.cc
+@@ -41,6 +41,7 @@ limitations under the License.
+ #include "tensorflow/compiler/jit/deadness_analysis.h"
+ #include "tensorflow/compiler/jit/defs.h"
+ #include "tensorflow/compiler/jit/device_util.h"
++#include "tensorflow/compiler/jit/encapsulate_util.h"
+ #include "tensorflow/compiler/jit/flags.h"
+ #include "tensorflow/compiler/jit/resource_operation_safety_analysis.h"
+ #include "tensorflow/compiler/jit/xla_cluster_util.h"
+@@ -135,8 +136,6 @@ class MarkForCompilationPassImpl {
+     int annotate_cluster_id;
+ 
+     bool enable_cluster_parallel;
+-
+-    bool cluster_single_dynamic_dim;  // New flag to control single dynamic dim clustering
+   };
+ 
+   MarkForCompilationPassImpl(DebugOptions debug_options, Graph* graph,
+@@ -780,7 +779,7 @@ static xla::DynExpr* DimExprToDynExpr(const DimExpr* e) {
+ 
+ // Runs Grappler static inference and logs any ExpressionProto found in output
+ // tensor shapes (from GraphProperties, not from _output_shapes attrs).
+-void LogExpressionsViaGraphProperties(const tensorflow::Graph& graph) {
++void LogExpressionsViaGraphProperties(tensorflow::Graph& graph) {
+   using tensorflow::ExpressionProto;
+   using tensorflow::GraphDef;
+   using tensorflow::NodeDef;
+@@ -790,6 +789,7 @@ void LogExpressionsViaGraphProperties(const tensorflow::Graph& graph) {
+ 
+   GraphDef graph_def;
+   graph.ToGraphDef(&graph_def);
++  auto node_name_index = graph.BuildNodeNameIndex();
+ 
+   GrapplerItem item;
+   item.id = "mark_for_compilation_pass_expr_dump";
+@@ -811,14 +811,31 @@ void LogExpressionsViaGraphProperties(const tensorflow::Graph& graph) {
+   int found = 0;
+   VLOG(1) << "[EXPR][GP] === GraphProperties output expr dump ===";
+ 
++  auto convert_graph_properties_shape = [](const TensorShapeProto& gp_shape) {
++    TensorShapeProto out;
++    out.set_unknown_rank(gp_shape.unknown_rank());
++    for (const auto& dim : gp_shape.dim()) {
++      out.add_dim()->set_size(dim.size());
++      ExpressionProto* expr = out.add_expressions();
++      if (dim.expr().node_type_case() != ExpressionProto::NODE_TYPE_NOT_SET) {
++        *expr = dim.expr();
++      } else {
++        expr->set_constant_value(dim.size());
++      }
++    }
++    return out;
++  };
+ 
+   for (const NodeDef& n : graph_def.node()) {
+     if (!props.HasOutputProperties(n.name())) continue;
+     const auto& outs = props.GetOutputProperties(n.name());
++    std::vector<TensorShapeProto> inferred_output_shapes;
++    inferred_output_shapes.reserve(outs.size());
+     std::vector<std::vector<std::unique_ptr<DimExpr>>> list_exprs(outs.size());
+     for (int out_idx = 0; out_idx < static_cast<int>(outs.size()); ++out_idx) {
+       const auto& tp = outs[out_idx];
+       const TensorShapeProto& shp = tp.shape();
++      inferred_output_shapes.push_back(convert_graph_properties_shape(shp));
+ 
+       std::vector<std::unique_ptr<DimExpr>> exprs;
+       for (int d = 0; d < shp.dim_size(); ++d) {
+@@ -845,6 +862,11 @@ void LogExpressionsViaGraphProperties(const tensorflow::Graph& graph) {
+       list_exprs[out_idx] = std::move(exprs);
+     }
+     expr_map[n.name()] = std::move(list_exprs);
++    auto node_it = node_name_index.find(n.name());
++    if (node_it != node_name_index.end()) {
++      node_it->second->AddAttr(kXlaInferredOutputTensorShapesAttrName,
++                               inferred_output_shapes);
++    }
+ 
+   }
+ 
+@@ -892,9 +914,29 @@ absl::StatusOr<bool> MarkForCompilationPassImpl::Initialize() {
+   if (debug_options_.annotate_cluster_id) {
+     TF_RETURN_IF_ERROR(AssignAnnotatedClusterIDs());
+   }
+-  if (debug_options_.cluster_single_dynamic_dim) {
++  if (debug_options_.enable_dynamic_sizes) {
+     LogExpressionsViaGraphProperties(*graph_);
+     TF_RETURN_IF_ERROR(AssignDimVars());
++    for (Node* n : graph_->op_nodes()) {
++      bool mark_shape_derived = false;
++      if (n->type_string() == "Shape" || n->type_string() == "ShapeN") {
++        mark_shape_derived = true;
++      } else if (n->type_string() == "Cast") {
++        for (const Edge* edge : n->in_edges()) {
++          if (edge->IsControlEdge()) continue;
++          const Node* src = edge->src();
++          if (src->type_string() == "Shape" || src->type_string() == "ShapeN") {
++            mark_shape_derived = true;
++            break;
++          }
++        }
++      }
++      if (mark_shape_derived) {
++        n->AddAttr(kXlaShapeDerivedAttrName, true);
++        VLOG(1) << "MarkForCompilation marked shape-derived node "
++                << n->name() << " op=" << n->type_string();
++      }
++    }
+   }
+   if (debug_options_.enable_cluster_parallel) {
+     TF_RETURN_IF_ERROR(AssignParallelChains());
+@@ -2082,7 +2124,7 @@ absl::StatusOr<bool> MarkForCompilationPassImpl::TryToContractEdge(
+         from, to, "the two nodes do not have same annotated ids");
+   }
+ 
+-  if (debug_options_.cluster_single_dynamic_dim) {
++  if (debug_options_.enable_dynamic_sizes) {
+     if (from->dim_vars().size() > 1 || to->dim_vars().size() > 1) {
+       std::string from_str = "from_vars: ";
+       for (auto id : from->dim_vars()) {
+@@ -2505,8 +2547,6 @@ absl::Status MarkForCompilationPass::Run(
+   debug_options.dump_graphs = flags->tf_xla_clustering_debug;
+   debug_options.annotate_cluster_id = flags->tf_xla_annotate_cluster_id;
+   debug_options.enable_cluster_parallel = flags->tf_xla_cluster_parallel;
+-  debug_options.cluster_single_dynamic_dim =
+-      flags->tf_xla_cluster_single_dynamic_dim;  // Updated option name
+ 
+   return MarkForCompilation(options, debug_options);
+ }
+diff --git a/tensorflow/compiler/jit/xla_batch_matcher.cc b/tensorflow/compiler/jit/xla_batch_matcher.cc
+index 3cea1b8a3d1..c6f2f50fecf 100644
+--- a/tensorflow/compiler/jit/xla_batch_matcher.cc
++++ b/tensorflow/compiler/jit/xla_batch_matcher.cc
+@@ -5,9 +5,7 @@
+ namespace tensorflow {
+ 
+ XlaBatchMatcher::XlaBatchMatcher() {
+-  const std::string xla_compile_batch_sizes =
+-      xla::GetDebugOptionsFromFlags().xla_compile_batch_sizes();
+-  env_str_ = xla_compile_batch_sizes.c_str();
++  env_str_ = xla::GetDebugOptionsFromFlags().xla_compile_batch_sizes();
+   parse_env_config();
+ }
+ 
+@@ -89,13 +87,7 @@ void XlaBatchMatcher::print_all_batches() {
+ // For example, export XLA_COMPILE_BATCH_SIZES="10:100:10, 977"
+ void XlaBatchMatcher::parse_env_config() {
+   // If the env var not set or is empty, filled with the nearest power of two by default
+-  if (!env_str_) {
+-    VLOG(2) << "[XLA_BATCH_WARN] Env var " << "--tf_xla_compile_batch_sizes" <<
+-      " not set, filled with the nearest power of two by default";
+-    return;
+-  }
+-
+-  if (std::string(env_str_).empty()) {
++  if (env_str_.empty()) {
+     VLOG(2) << "[XLA_BATCH_WARN] Env var " << "--tf_xla_compile_batch_sizes" <<
+         "is empty, filled with the nearest power of two by default";
+     return;
+diff --git a/tensorflow/compiler/jit/xla_batch_matcher.h b/tensorflow/compiler/jit/xla_batch_matcher.h
+index 0ef9a2dd13a..7a294f54302 100644
+--- a/tensorflow/compiler/jit/xla_batch_matcher.h
++++ b/tensorflow/compiler/jit/xla_batch_matcher.h
+@@ -31,10 +31,10 @@ class XlaBatchMatcher {
+     int64_t find_min_larger_batch(int64_t real_batch);
+ 
+     std::vector<int64_t> all_batches_;
+-    const char* env_str_;
++    std::string env_str_;
+     int64_t last_batch_ = -1;
+ };
+ 
+ }  // namespace tensorflow
+ 
+-#endif  // TENSORFLOW_COMPILER_JIT_KERNELS_XLA_BATCH_MATCHER_H_
+\ No newline at end of file
++#endif  // TENSORFLOW_COMPILER_JIT_KERNELS_XLA_BATCH_MATCHER_H_
+diff --git a/tensorflow/compiler/tf2xla/graph_compiler.cc b/tensorflow/compiler/tf2xla/graph_compiler.cc
+index f23c423fbb2..9d6a1752a34 100644
+--- a/tensorflow/compiler/tf2xla/graph_compiler.cc
++++ b/tensorflow/compiler/tf2xla/graph_compiler.cc
+@@ -83,6 +83,11 @@ absl::Status PrepareArguments(
+       case XlaExpression::Kind::kConstant:
+         arg.kind = XlaCompiler::Argument::kConstant;
+         arg.constant_value = *expressions[i]->constant_value();
++        if (expressions[i]->dynamic_constant_index().has_value()) {
++          arg.dynamic_constant_index =
++              *expressions[i]->dynamic_constant_index();
++          arg.dynamic_constant_expr = expressions[i]->dynamic_constant_expr();
++        }
+         break;
+       case XlaExpression::Kind::kXlaOp:
+         if (arg_must_be_compile_time_constant[i]) {
+diff --git a/tensorflow/compiler/tf2xla/kernels/const_op.cc b/tensorflow/compiler/tf2xla/kernels/const_op.cc
+index 043a263b9f2..53f6281be5f 100644
+--- a/tensorflow/compiler/tf2xla/kernels/const_op.cc
++++ b/tensorflow/compiler/tf2xla/kernels/const_op.cc
+@@ -117,9 +117,21 @@ class ConstOp : public XlaOpKernel {
+   void Compile(XlaOpKernelContext* ctx) override {
+     xla::XlaBuilder* b = ctx->builder();
+ 
++    bool has_dynamic = false;
++    TensorShapeProto inferred_shape_proto;
++    TensorShape shape;
++    if (GetNodeAttr(ctx->op_kernel().def(), "has_dynamic", &has_dynamic).ok() &&
++        has_dynamic) {
++      if (GetNodeAttr(ctx->op_kernel().def(), "user_inferred_shape",
++                      &inferred_shape_proto)
++              .ok()) {
++        shape = TensorShape(inferred_shape_proto);
++      }
++    }
++
+     // To avoid blowups for large constants filled with the same value,
+     // recognize that case and emit a scalar broadcast instead.
+-    TensorShape shape(proto_.tensor_shape());
++    shape = has_dynamic ? shape : TensorShape(proto_.tensor_shape());
+     if (shape.num_elements() > 1) {
+       xla::XlaOp value = GetScalarConst(proto_, b);
+       if (value.valid()) {
+@@ -129,11 +141,34 @@ class ConstOp : public XlaOpKernel {
+       }
+     }
+ 
+-    Tensor tensor(proto_.dtype());
+-    OP_REQUIRES(ctx, tensor.FromProto(cpu_allocator(), proto_),
+-                errors::InvalidArgument("Cannot parse tensor from proto: ",
+-                                        proto_.DebugString()));
+-    ctx->SetConstantOutput(0, tensor);
++    if (has_dynamic) {
++      std::vector<xla::XlaOp> dimension_constants;
++      for (int i = 0; i < shape.dims(); ++i) {
++        if (shape.get_expression(i)->is_dynamic()) {
++          // Make a dummy op to store shape expression
++          xla::XlaOp zero = xla::ConstantR0<int32>(b, 0);
++          xla::XlaOp dummy_op = xla::Broadcast(zero, shape.dim_sizes(),
++                                               shape.get_expressions());
++          xla::XlaOp outerbatch = xla::GetOuterBatchValue(dummy_op);
++          // TODO: Handle expression arithmetics * + - /
++          dimension_constants.push_back(xla::Reshape(outerbatch, {1}));
++        } else {
++          int32_t dim_val = static_cast<int32_t>(shape.dim_size(i));
++          xla::XlaOp scalar_const = xla::ConstantR0<int32_t>(b, dim_val);
++          dimension_constants.push_back(xla::Reshape(scalar_const, {1}));
++        }
++      }
++
++      xla::XlaOp combined_shape_constant = xla::ConcatInDim(b,
++                                                        dimension_constants, 0);
++      ctx->SetOutput(0, combined_shape_constant);
++    } else {
++      Tensor tensor(proto_.dtype());
++      OP_REQUIRES(ctx, tensor.FromProto(cpu_allocator(), proto_),
++                  errors::InvalidArgument("Cannot parse tensor from proto: ",
++                                          proto_.DebugString()));
++      ctx->SetConstantOutput(0, tensor);
++    }
+   }
+ 
+  private:
+diff --git a/tensorflow/compiler/tf2xla/kernels/reduction_ops.cc b/tensorflow/compiler/tf2xla/kernels/reduction_ops.cc
+index be6b6e07765..f1342c7e187 100644
+--- a/tensorflow/compiler/tf2xla/kernels/reduction_ops.cc
++++ b/tensorflow/compiler/tf2xla/kernels/reduction_ops.cc
+@@ -148,21 +148,10 @@ class MeanOp : public XlaReductionOp {
+     xla::XlaOp result = reduce_output;
+     xla::Shape bounded_shape = builder->GetShape(input).value();
+     int64_t divisor_value = bounded_shape.dimensions(dimensions_to_reduce[0]);
+-    xla::XlaOp divisor;
+-    MarkForCompilationPassFlags* flags = GetMarkForCompilationPassFlags();
+-    if (flags->tf_xla_enable_dynamic_sizes && dimensions_to_reduce[0] == 0) {
+-      divisor = xla::GetOuterBatchValue(input);
+-    } else {
+-      divisor = xla::GetDimensionSize(input, dimensions_to_reduce[0]);
+-    }
++    xla::XlaOp divisor = xla::GetDimensionSize(input, dimensions_to_reduce[0]);
+     for (int i = 1; i < dimensions_to_reduce.size(); i++) {
+       int64_t size_value = bounded_shape.dimensions(dimensions_to_reduce[i]);
+-      xla::XlaOp size;
+-      if (flags->tf_xla_enable_dynamic_sizes && dimensions_to_reduce[i] == 0) {
+-        size = xla::GetOuterBatchValue(input);
+-      } else {
+-        size = xla::GetDimensionSize(input, dimensions_to_reduce[i]);
+-      }
++      xla::XlaOp size = xla::GetDimensionSize(input, dimensions_to_reduce[i]);
+       if (size_value * divisor_value > std::numeric_limits<int32_t>::max()) {
+         result = result / xla::ConvertElementType(divisor, xla_reduction_type_);
+         divisor_value = size_value;
+diff --git a/tensorflow/compiler/tf2xla/kernels/reshape_op.cc b/tensorflow/compiler/tf2xla/kernels/reshape_op.cc
+index 09dd170fd56..7f444777cd4 100644
+--- a/tensorflow/compiler/tf2xla/kernels/reshape_op.cc
++++ b/tensorflow/compiler/tf2xla/kernels/reshape_op.cc
+@@ -165,9 +165,12 @@ class ReshapeOp : public XlaOpKernel {
+               input, xla::Zero(ctx->builder(), input_xla_shape->element_type()),
+               0, 0, padded_input_num - input_num_elements);
+           input_shape.set_dim(0, padded_input_num);
+-          input_shape.set_expression(
+-              0, xla::DynExpr::_(
+-                     padded_input_num));  // Issue here as it depends on ceil
++          // This expression only approximates the padded size: the true value
++          // uses ceil(input_num_elements / product) * product, which we do not
++          // model symbolically here.
++          xla::DynExpr* padded_input_num_expr =
++              (*(*input_num_elements_expr / *product_expr) * *product_expr)->s();
++          input_shape.set_expression(0, padded_input_num_expr);
+         }
+       }
+       shape.set_dim(unknown_index, missing);
+@@ -192,14 +195,14 @@ class ReshapeOp : public XlaOpKernel {
+ 
+     std::vector<xla::XlaOp> output_dim_sizes;
+     std::vector<bool> dims_are_dynamic;
+-    std::vector<xla::DynExpr*> expressions;
++    std::vector<xla::DynExpr*> output_dim_exprs;
+     const auto& dims = shape.dims();
+     dims_are_dynamic.reserve(dims);
+     output_dim_sizes.reserve(dims);
+     for (int64_t i = 0; i < dims; ++i) {
+       output_dim_sizes.push_back(
+           xla::Reshape(xla::Slice(ctx->Input(1), {i}, {i + 1}, {1}), {}));
+-      expressions.push_back(xla::DynExpr::_(-10));
++      output_dim_exprs.push_back(xla::DynExpr::_(-111));
+     }
+     OP_REQUIRES_OK(
+         ctx, ctx->ResolveInputDynamismIntoPredVector(1, &dims_are_dynamic));
+@@ -207,7 +210,7 @@ class ReshapeOp : public XlaOpKernel {
+       // No unknown index.
+       ctx->SetOutput(
+           0, xla::DynamicReshape(input, output_dim_sizes, shape.dim_sizes(),
+-                                 dims_are_dynamic, expressions));
++                                 dims_are_dynamic, output_dim_exprs));
+       return;
+     }
+     auto common_factors =
+@@ -218,26 +221,30 @@ class ReshapeOp : public XlaOpKernel {
+       auto start = common_factors[i];
+       auto end = common_factors[i + 1];
+       bool input_is_dynamic = false;
+-      xla::DynExpr* expression = xla::DynExpr::_(-20);
+       // product of all input dims in this group. E.g., in
+       // reshape(Tensor([2, 3, 3]), [3, -1, 3]) product of the group
+       // containing -1 will be 6.
+       xla::XlaOp product = xla::One(ctx->builder(), xla::S32);
++      xla::DynExpr* product_expr = xla::DynExpr::one;
+       for (int64_t dim = start.first; dim < end.first; ++dim) {
+         if (input_xla_shape->is_dynamic_dimension(dim)) {
+           input_is_dynamic = true;
+         }
+         product = xla::Mul(product, xla::GetDimensionSize(input, dim));
++        product_expr = (*product_expr * *input_shape.get_expression(dim))->s();
+       }
+       bool unknown_dim_in_group = false;
+       // The real size for the -1 dimension in a reshape. E.g., in
+       // reshape(Tensor([2, 3, 3]), [3, -1, 3]) this will be 2.
+       xla::XlaOp unknown_dim_size = product;
++      xla::DynExpr* unknown_dim_expr = product_expr;
+       for (int64_t dim = start.second; dim < end.second; ++dim) {
+         if (dim == unknown_index) {
+           unknown_dim_in_group = true;
+         } else {
+           unknown_dim_size = xla::Div(unknown_dim_size, output_dim_sizes[dim]);
++          unknown_dim_expr =
++              (*unknown_dim_expr / *output_dim_exprs[dim])->s();
+         }
+       }
+ 
+@@ -245,13 +252,13 @@ class ReshapeOp : public XlaOpKernel {
+         // If input dim is dynamic, output dim at the -1 position must be
+         // dynamic. Similarly, if input dim is static, output dim has to be
+         // static at the -1 dimension.
+-        expressions[unknown_index] = expression;
++        output_dim_exprs[unknown_index] = unknown_dim_expr;
+         dims_are_dynamic[unknown_index] = input_is_dynamic;
+         output_dim_sizes[unknown_index] = unknown_dim_size;
+ 
+         ctx->SetOutput(
+             0, xla::DynamicReshape(input, output_dim_sizes, shape.dim_sizes(),
+-                                   dims_are_dynamic, expressions));
++                                   dims_are_dynamic, output_dim_exprs));
+         VLOG(2) << "Reshape from " << ctx->InputXlaShape(0)->ToString()
+                 << " to " << xla::VectorString(shape.dim_sizes())
+                 << ", dynamic_dims=" << xla::VectorString(dims_are_dynamic);
+diff --git a/tensorflow/compiler/tf2xla/kernels/reverse_sequence_op.cc b/tensorflow/compiler/tf2xla/kernels/reverse_sequence_op.cc
+index 5cecbf37706..0515dd3b785 100644
+--- a/tensorflow/compiler/tf2xla/kernels/reverse_sequence_op.cc
++++ b/tensorflow/compiler/tf2xla/kernels/reverse_sequence_op.cc
+@@ -86,11 +86,17 @@ class ReverseSequenceOp : public XlaOpKernel {
+     xla::XlaOp back = xla::Sub(seq_lens, xla::ScalarLike(seq_lens, 1));
+     xla::XlaOp batch_idx = xla::Iota(
+         builder,
+-        xla::ShapeUtil::MakeShape(seq_lens_type, {batch_size, max_seq_len, 1}),
++        xla::ShapeUtil::MakeShape(seq_lens_type, {batch_size, max_seq_len, 1},
++                                  {input_shape.get_expression(batch_dim_),
++                                   input_shape.get_expression(seq_dim_),
++                                   xla::DynExpr::one}),
+         /*iota_dimension=*/0);
+     xla::XlaOp forward_idx = xla::Iota(
+         builder,
+-        xla::ShapeUtil::MakeShape(seq_lens_type, {batch_size, max_seq_len, 1}),
++        xla::ShapeUtil::MakeShape(seq_lens_type, {batch_size, max_seq_len, 1},
++                                  {input_shape.get_expression(batch_dim_),
++                                   input_shape.get_expression(seq_dim_),
++                                   xla::DynExpr::one}),
+         /*iota_dimension=*/1);
+     xla::XlaOp reverse_idx = xla::Sub(back, forward_idx, {0});
+     reverse_idx = xla::Select(xla::Lt(reverse_idx, xla::ZerosLike(reverse_idx)),
+diff --git a/tensorflow/compiler/tf2xla/kernels/shape_op.cc b/tensorflow/compiler/tf2xla/kernels/shape_op.cc
+index d376dfb9240..5d37b2f4283 100644
+--- a/tensorflow/compiler/tf2xla/kernels/shape_op.cc
++++ b/tensorflow/compiler/tf2xla/kernels/shape_op.cc
+@@ -340,6 +340,7 @@ class SqueezeOp : public XlaOpKernel {
+     absl::flat_hash_set<int32_t> wrapped_squeeze_dims;
+     wrapped_squeeze_dims.reserve(squeeze_dims_.size());
+     std::vector<int64_t> new_shape;
++    std::vector<xla::DynExpr*> new_exprs;
+     // Validate squeeze dims against the input.
+     for (int32_t dim : squeeze_dims_) {
+       OP_REQUIRES(
+@@ -367,6 +368,7 @@ class SqueezeOp : public XlaOpKernel {
+         } else {
+           // This dimension is not being squeezed.
+           new_shape.push_back(existing_dim);
++          new_exprs.push_back(shape.expressions(i));
+         }
+       } else {
+         OP_REQUIRES(
+@@ -377,11 +379,12 @@ class SqueezeOp : public XlaOpKernel {
+         // Copy over all non-1-length dimensions.
+         if (existing_dim != 1) {
+           new_shape.push_back(existing_dim);
++          new_exprs.push_back(shape.expressions(i));
+         }
+       }
+     }
+ 
+-    ctx->SetOutput(0, xla::Reshape(ctx->Input(0), new_shape));
++    ctx->SetOutput(0, xla::Reshape(ctx->Input(0), new_shape, new_exprs));
+   }
+ 
+  private:
+diff --git a/tensorflow/compiler/tf2xla/kernels/slice_op.cc b/tensorflow/compiler/tf2xla/kernels/slice_op.cc
+index ef93f16c78c..caffe874e97 100644
+--- a/tensorflow/compiler/tf2xla/kernels/slice_op.cc
++++ b/tensorflow/compiler/tf2xla/kernels/slice_op.cc
+@@ -66,13 +66,17 @@ class SliceOp : public XlaOpKernel {
+         ctx->ConstantInputAsIntVector(2, &size).ok();
+     if (all_begins_are_constant && all_sizes_are_constant) {
+       std::vector<int64_t> wrapped_size(size.size());
++      std::vector<xla::DynExpr*> wrapped_size_exprs(size.size());
+       // `begin` is a compile-time constant.
+       for (int i = 0; i < input_dims; ++i) {
+         if (size[i] == -1) {
+           // A size[i] of -1 means "all elements from begin[i] to dim_size(i)".
+           wrapped_size[i] = input_shape.dim_size(i) - begin[i];
++          wrapped_size_exprs[i] =
++              (*input_shape.get_expression(i) - begin[i])->s();
+         } else {
+           wrapped_size[i] = size[i];
++          wrapped_size_exprs[i] = xla::DynExpr::_(size[i]);
+         }
+       }
+ 
+@@ -107,7 +111,7 @@ class SliceOp : public XlaOpKernel {
+       exprs.reserve(begin.size());
+       for (int i = 0; i < begin.size(); ++i) {
+         limits.push_back(begin[i] + wrapped_size[i]);
+-        exprs.push_back(xla::DynExpr::_(begin[i] + wrapped_size[i]));
++        exprs.push_back((*begin_exprs[i] + *wrapped_size_exprs[i])->s());
+       }
+       std::vector<int64_t> strides(begin.size(), 1);
+       auto slice =
+@@ -163,7 +167,13 @@ class SliceOp : public XlaOpKernel {
+       }
+       if (all_sizes_are_constant && !constant_size_is_minus_one) {
+         xla::XlaOp input = ctx->Input(0);
+-        ctx->SetOutput(0, xla::DynamicSlice(input, begin_indices, size));
++        std::vector<xla::DynExpr*> output_exprs;
++        output_exprs.reserve(size.size());
++        for (int64_t d : size) {
++          output_exprs.push_back(xla::DynExpr::_(d));
++        }
++        ctx->SetOutput(
++            0, xla::DynamicSlice(input, begin_indices, size, output_exprs));
+       } else {
+         // Size is not constant, use input size as upperbound and then set
+         // dimension size on it.
+diff --git a/tensorflow/compiler/tf2xla/kernels/split_op.cc b/tensorflow/compiler/tf2xla/kernels/split_op.cc
+index 482438cedfb..bf0c294e21f 100644
+--- a/tensorflow/compiler/tf2xla/kernels/split_op.cc
++++ b/tensorflow/compiler/tf2xla/kernels/split_op.cc
+@@ -211,21 +211,28 @@ class SplitVOp : public XlaOpKernel {
+           input_shape.dim_size(split_dim) - total_split_size;
+     }
+ 
+-    // The vectors we will use to define the slice. The entry for the
+-    // split dimensions varies for each output.
++    // The vectors we will use to define the slice. The entry for the split
++    // dimension varies for each output.
+     std::vector<int64_t> begin(input_shape.dims(), 0);
+     auto dim_sizes = input_shape.dim_sizes();
+     std::vector<int64_t> limits(dim_sizes.begin(), dim_sizes.end());
+     std::vector<int64_t> strides(input_shape.dims(), 1);
++    std::vector<xla::DynExpr*> begin_expr(input_shape.dims(),
++                                          xla::DynExpr::zero);
++    auto input_exprs = input_shape.get_expressions();
++    std::vector<xla::DynExpr*> limits_expr(input_exprs.begin(),
++                                           input_exprs.end());
+     for (int i = 0; i < num_split; ++i) {
+-      TensorShape output_shape(input_shape);
+       int slice_size = split_sizes[i];
+-      output_shape.set_dim(split_dim, slice_size);
++      xla::DynExpr* slice_expr = xla::DynExpr::_(slice_size);
+ 
+       // Slice out the ith split from the split dimension.
+       limits[split_dim] = begin[split_dim] + slice_size;
+-      ctx->SetOutput(i, xla::Slice(input, begin, limits, strides));
++      limits_expr[split_dim] = (*begin_expr[split_dim] + *slice_expr)->s();
++      ctx->SetOutput(
++          i, xla::Slice(input, begin, limits, begin_expr, limits_expr, strides));
+       begin[split_dim] = limits[split_dim];
++      begin_expr[split_dim] = limits_expr[split_dim];
+     }
+   }
+ };
+diff --git a/tensorflow/compiler/tf2xla/xla_argument.h b/tensorflow/compiler/tf2xla/xla_argument.h
+index 9873082c3f4..2694cd275be 100644
+--- a/tensorflow/compiler/tf2xla/xla_argument.h
++++ b/tensorflow/compiler/tf2xla/xla_argument.h
+@@ -76,6 +76,11 @@ struct XlaArgument {
+   // host-memory tensor.
+   Tensor constant_value;
+ 
++  // Some compile-time constants are really folded dynamic values.
++  // When non-negative, marks the single constant element that later passes may
++  // reinterpret as coming from a dynamic expression instead of the literal.
++  int64_t dynamic_constant_index = -1;
++  xla::DynExpr* dynamic_constant_expr = nullptr;
+   // The upper bounds of the value.
+   std::optional<Tensor> value_bound;
+ 
+diff --git a/tensorflow/compiler/tf2xla/xla_compiler.cc b/tensorflow/compiler/tf2xla/xla_compiler.cc
+index 84a5b1e5c05..a8893ecfac1 100644
+--- a/tensorflow/compiler/tf2xla/xla_compiler.cc
++++ b/tensorflow/compiler/tf2xla/xla_compiler.cc
+@@ -32,6 +32,7 @@ limitations under the License.
+ #include "absl/container/flat_hash_map.h"
+ #include "absl/memory/memory.h"
+ #include "absl/status/status.h"
++#include "absl/strings/str_cat.h"
+ #include "absl/strings/string_view.h"
+ #include "absl/synchronization/mutex.h"
+ #include "absl/types/variant.h"
+@@ -93,7 +94,6 @@ namespace {
+ constexpr char kSingleOpComponent[] = "TF2XLA_XLA_COMPILER_COMPILE_SINGLE_OP";
+ constexpr char kCompileFunctionComponent[] =
+     "TF2XLA_XLA_COMPILER_COMPILE_FUNCTION";
+-
+ // Checks that arguments `args` match types `types`.
+ absl::Status CheckSignature(const DataTypeVector& types,
+                             absl::Span<const XlaCompiler::Argument> args) {
+@@ -1119,6 +1119,10 @@ absl::Status XlaCompiler::BuildArguments(
+       }
+       case XlaCompiler::Argument::kConstant:
+         arg_expression = XlaExpression::Constant(arg.constant_value);
++        if (arg.dynamic_constant_index >= 0) {
++          arg_expression.set_dynamic_constant_index(arg.dynamic_constant_index);
++          arg_expression.set_dynamic_constant_expr(arg.dynamic_constant_expr);
++        }
+         break;
+       case XlaCompiler::Argument::kInvalid:
+         return errors::Internal(
+diff --git a/tensorflow/compiler/tf2xla/xla_expression.cc b/tensorflow/compiler/tf2xla/xla_expression.cc
+index 61bd10e413c..4ae5aa30e5b 100644
+--- a/tensorflow/compiler/tf2xla/xla_expression.cc
++++ b/tensorflow/compiler/tf2xla/xla_expression.cc
+@@ -17,9 +17,11 @@ limitations under the License.
+ 
+ #include "tensorflow/compiler/tf2xla/literal_util.h"
+ #include "tensorflow/compiler/tf2xla/shape_util.h"
++#include "tensorflow/core/framework/tensor_shape.pb.h"
+ #include "xla/hlo/builder/value_inference.h"
+ #include "tensorflow/core/framework/types.pb.h"
+ #include "tensorflow/core/lib/core/errors.h"
++#include "tensorflow/core/platform/logging.h"
+ 
+ namespace tensorflow {
+ 
+@@ -95,6 +97,24 @@ xla::XlaOp XlaExpression::AsXlaOp(xla::XlaBuilder* builder) const {
+         xla::BorrowingLiteral literal;
+         TF_RETURN_IF_ERROR(
+             HostTensorToBorrowingLiteral(*constant_value_, &literal));
++        if (!dynamic_constant_index_.has_value() ||
++            dynamic_constant_expr_ == nullptr) {
++          return xla::ConstantLiteral(builder, literal);
++        }
++
++        xla::FrontendAttributes attributes = builder->frontend_attributes();
++        (*attributes.mutable_map())["dynamic_constant_index"] =
++            std::to_string(*dynamic_constant_index_);
++        xla::ExpressionProto expr_proto;
++        dynamic_constant_expr_->to_proto(&expr_proto);
++        (*attributes.mutable_map())["dynamic_constant_expr"] =
++            expr_proto.ShortDebugString();
++        VLOG(1) << "Marking HLO constant with dynamic_constant_index="
++                << *dynamic_constant_index_
++                << " dynamic_constant_expr="
++                << expr_proto.ShortDebugString();
++        xla::XlaScopedFrontendAttributesAssignment assign_frontend_attributes(
++            builder, attributes);
+         return xla::ConstantLiteral(builder, literal);
+       }
+       case Kind::kTensorList:
+diff --git a/tensorflow/compiler/tf2xla/xla_expression.h b/tensorflow/compiler/tf2xla/xla_expression.h
+index d410b79a3da..173e3725fb5 100644
+--- a/tensorflow/compiler/tf2xla/xla_expression.h
++++ b/tensorflow/compiler/tf2xla/xla_expression.h
+@@ -112,6 +112,17 @@ class XlaExpression {
+   // Return the dynamism of the expression, if available.
+   std::optional<Tensor> value_dynamism() const { return value_dynamism_; }
+ 
++  std::optional<int64_t> dynamic_constant_index() const {
++    return dynamic_constant_index_;
++  }
++  void set_dynamic_constant_index(int64_t index) {
++    dynamic_constant_index_ = index;
++  }
++  xla::DynExpr* dynamic_constant_expr() const { return dynamic_constant_expr_; }
++  void set_dynamic_constant_expr(xla::DynExpr* expr) {
++    dynamic_constant_expr_ = expr;
++  }
++
+   XlaResource* resource() const { return resource_; }
+ 
+   // Returns a human-readable summary of the expression.
+@@ -164,6 +175,11 @@ class XlaExpression {
+   // Indicate whether each value inside a tensor is dynamic or not.
+   std::optional<Tensor> value_dynamism_;
+ 
++  // For constant expressions, marks a single element that later passes may
++  // reinterpret as coming from a dynamic expression instead of the literal.
++  std::optional<int64_t> dynamic_constant_index_;
++  xla::DynExpr* dynamic_constant_expr_ = nullptr;
++
+   // The resource, if kind_ == kResource. Not owned.
+   XlaResource* resource_ = nullptr;
+ };
+diff --git a/tensorflow/core/common_runtime/constant_folding.cc b/tensorflow/core/common_runtime/constant_folding.cc
+index 0a80e85ba83..ceae157b5b7 100644
+--- a/tensorflow/core/common_runtime/constant_folding.cc
++++ b/tensorflow/core/common_runtime/constant_folding.cc
+@@ -49,6 +49,7 @@ namespace tensorflow {
+ namespace {
+ 
+ const char kScopedAllocatorAttrName[] = "_scoped_allocator";
++const char kXlaShapeDerivedAttrName[] = "_xla_shape_derived";
+ 
+ // For stateless RNGs ops, they are pure but device-dependent. Those ops are not
+ // constant-foldable.
+@@ -244,6 +245,11 @@ bool IsConstantFoldable(
+     int64_t max_constant_size_in_bytes,
+     std::unordered_map<const Node*, std::vector<Tensor>>*
+         shape_replacement_map) {
++  if (n->attrs().FindByString(kXlaShapeDerivedAttrName) != nullptr) {
++    VLOG(1) << "Skipping constant folding for shape-derived node "
++            << n->name() << " op=" << n->type_string();
++    return false;
++  }
+   if (n->IsConstant()) {
+     // Skip constant folding resources as they cannot be deep copied.
+     return n->output_type(0) != DT_RESOURCE;
+@@ -437,6 +443,28 @@ void AddNodeToConstantGraph(
+   }
+ }
+ 
++bool GetShapeFromArgNode(const Node* node, TensorShapeProto* out_shape) {
++  for (const Edge* edge : node->in_edges()) {
++    if (edge->IsControlEdge()) continue;
++
++    Node* input_node = edge->src();
++    if (input_node->type_string() == "_Arg") {
++      std::vector<TensorShapeProto> shapes;
++      if (GetNodeAttr(input_node->def(), "_output_shapes", &shapes)
++              .ok() &&
++          !shapes.empty()) {
++        for (auto expression : TensorShape(shapes[0]).get_expressions()) {
++          if (expression->is_dynamic()) {
++            *out_shape = shapes[0];
++            return true;
++          }
++        }
++      }
++    }
++  }
++  return false;
++}
++
+ // Replaces constant-foldable shape node n by a vector of constants in
+ // constant_graph, which is being built up for subsequent evaluation of constant
+ // propagation. node_map is the mapping of nodes in the original graph to nodes
+@@ -449,12 +477,20 @@ void AddShapeNodeToConstantGraph(
+         shape_replacement_map,
+     std::unordered_map<Node*, std::vector<Node*>>* node_map,
+     const ConstantFoldNameGenerator& generate_new_name, Graph* constant_graph) {
++
++  TensorShapeProto user_inferred_shape;
++  bool has_dynamic = GetShapeFromArgNode(n, &user_inferred_shape);
++
+   std::vector<Node*>& added = (*node_map)[n];
+   const string& node_name = n->name();
+   for (const Tensor& t : shape_replacement_map.at(n)) {
++    VLOG(1) << "Constant folding shape node " << node_name
++            << " into Const with value " << t.SummarizeValue(16);
+     auto builder =
+         NodeDefBuilder(generate_new_name(constant_graph, node_name), "Const")
+             .Attr("dtype", t.dtype())
++            .Attr("has_dynamic", has_dynamic)
++            .Attr("user_inferred_shape", user_inferred_shape)
+             .Attr("value", t);
+     NodeDef def;
+     CHECK(builder.Finalize(&def).ok());
+@@ -575,8 +611,13 @@ bool ReplaceTensorWithConstant(
+   }
+   const string& node_name = n->name();
+   Node* constant_node;
++
++  TensorShapeProto user_inferred_shape;
++  bool has_dynamic = GetShapeFromArgNode(tensor.first, &user_inferred_shape);
+   auto builder = NodeDefBuilder(generate_new_name(graph, node_name), "Const")
+                      .Attr("dtype", constant.dtype())
++                     .Attr("has_dynamic", has_dynamic)
++                     .Attr("user_inferred_shape", user_inferred_shape)
+                      .Attr("value", constant);
+   if (partition_device) {
+     builder.Device(partition_device->name());
+@@ -592,6 +633,9 @@ bool ReplaceTensorWithConstant(
+ 
+   VLOG(1) << "Replacing " << tensor.first->name() << " :: " << tensor.second
+           << " with a constant";
++  VLOG(1) << "ReplaceTensorWithConstant creating Const from "
++          << tensor.first->name() << " :: " << tensor.second
++          << " with value " << constant.SummarizeValue(16);
+ 
+   if (!NodeBuilder(builder).Finalize(graph, &constant_node).ok()) {
+     return false;
+diff --git a/tensorflow/core/framework/tensor_shape.cc b/tensorflow/core/framework/tensor_shape.cc
+index f8f75d9a70a..31076d04337 100644
+--- a/tensorflow/core/framework/tensor_shape.cc
++++ b/tensorflow/core/framework/tensor_shape.cc
+@@ -784,8 +784,28 @@ void TensorShapeBase<Shape>::RemoveDimRange(int begin, int end) {
+   if (begin >= end) return;
+   absl::InlinedVector<int64_t, 8UL> vals;
+   AppendTo(*this, &vals);
++  std::vector<xla::DynExpr*> new_exprs = get_expressions();
++  if (begin < static_cast<int64_t>(new_exprs.size())) {
++    int64_t expr_end = end;
++    if (expr_end > static_cast<int64_t>(new_exprs.size())) {
++      expr_end = new_exprs.size();
++    }
++    if (expr_end > begin) {
++      new_exprs.erase(new_exprs.begin() + begin, new_exprs.begin() + expr_end);
++    }
++  }
++
+   vals.erase(vals.begin() + begin, vals.begin() + end);
++
++  // Truncate if the removed dims reduce rank below expression vector size.
++  const int64_t new_rank = vals.size();
++  if (new_exprs.size() > static_cast<size_t>(new_rank)) {
++    new_exprs.resize(new_rank);
++  }
++
++
+   ClearAllButDataType();
++  set_expressions(new_exprs);
+   for (auto dval : vals) {
+     AddDim(dval);
+   }
+@@ -823,9 +843,28 @@ absl::Status TensorShapeBase<Shape>::RemoveDimRangeWithStatus(int begin,
+ 
+   absl::InlinedVector<int64_t, 8UL> vals;
+   AppendTo(*this, &vals);
++
++  std::vector<xla::DynExpr*> new_exprs = get_expressions();
++
++  if (begin < static_cast<int64_t>(new_exprs.size())) {
++    int64_t expr_end = end;
++    if (expr_end > static_cast<int64_t>(new_exprs.size())) {
++      expr_end = new_exprs.size();
++    }
++    if (expr_end > begin) {
++      new_exprs.erase(new_exprs.begin() + begin, new_exprs.begin() + expr_end);
++    }
++  }
++
+   vals.erase(vals.begin() + begin, vals.begin() + end);
+   ClearAllButDataType();
+ 
++  const int64_t new_rank = vals.size();
++  if (new_exprs.size() > static_cast<size_t>(new_rank)) {
++    new_exprs.resize(new_rank);
++  }
++
++  set_expressions(new_exprs);
+   absl::Status s = absl::OkStatus();
+   for (auto dval : vals) {
+     s.Update(AddDimWithStatus(dval));
+diff --git a/tensorflow/core/kernels/function_ops.cc b/tensorflow/core/kernels/function_ops.cc
+index 7f131e3c23e..8a5936980ad 100644
+--- a/tensorflow/core/kernels/function_ops.cc
++++ b/tensorflow/core/kernels/function_ops.cc
+@@ -68,11 +68,14 @@ void ArgOp::Compute(OpKernelContext* ctx) {
+   };
+ 
+   Tensor t;
++  int64_t batch_size = -1;
+   if (frame->CanConsumeArg(index_)) {
+     frame->ConsumeArg(index_, &t);
+     OP_REQUIRES_OK(ctx, validate_type(t));
++    if (dynamic_dim_ >= 0) {
++      batch_size = t.dim_size(dynamic_dim_);
++    }
+     ctx->set_output(0, std::move(t));
+-    val = &t;
+   } else {
+     OP_REQUIRES_OK(ctx, frame->GetArg(index_, &val));
+     OP_REQUIRES_OK(ctx, validate_type(*val));
+@@ -89,7 +92,9 @@ void ArgOp::Compute(OpKernelContext* ctx) {
+                               return OkStatus();
+                             }));
+ 
+-    const int64_t batch_size = val->dim_size(dynamic_dim_);
++    if (batch_size < 0) {
++      batch_size = val->dim_size(dynamic_dim_);
++    }
+     VLOG(1) << "Found batch_size in dimension #" << dynamic_dim_;
+     if (bsr->GetBatchSize() == 0) {
+       bsr->SetBatchSize(batch_size);
+diff --git a/tensorflow/core/ops/array_ops.cc b/tensorflow/core/ops/array_ops.cc
+index 8d53c6dbb38..b54b0275c5c 100644
+--- a/tensorflow/core/ops/array_ops.cc
++++ b/tensorflow/core/ops/array_ops.cc
+@@ -719,6 +719,8 @@ REGISTER_OP("SplitV")
+ REGISTER_OP("Const")
+     .Output("output: dtype")
+     .Attr("value: tensor")
++    .Attr("user_inferred_shape: shape = {}")
++    .Attr("has_dynamic: bool = false")
+     .Attr("dtype: type")
+     .SetShapeFn([](InferenceContext* c) {
+       const TensorProto* proto = nullptr;
+diff --git a/tensorflow/core/util/strided_slice_op.cc b/tensorflow/core/util/strided_slice_op.cc
+index 26712412a54..29c5d56efec 100644
+--- a/tensorflow/core/util/strided_slice_op.cc
++++ b/tensorflow/core/util/strided_slice_op.cc
+@@ -346,6 +346,8 @@ absl::Status ValidateStridedSliceOp(
+     bool shrink_i = (dense_spec.shrink_axis_mask & (1 << i));
+     if (dim_i == -1) {
+       processing_shape->AddDim(shrink_i ? 1 : -1);
++      processing_shape->AddExpression(shrink_i ? xla::DynExpr::_(1)
++                                               : xla::DynExpr::_(-1));
+       continue;
+     }
+ 
+@@ -415,13 +417,15 @@ absl::Status ValidateStridedSliceOp(
+               "slice index ", begin_i, " of dimension ", i, " out of bounds.");
+         }
+       } else {
+-        begin_i = canonical(begin_i, 0);
+-        end_i = canonical(end_i, 1);
++        const int64_t begin_raw = begin_i;
++        const int64_t end_raw = end_i;
++        begin_i = canonical(begin_raw, 0);
++        end_i = canonical(end_raw, 1);
+         if (begin_expr) {
+-          (*begin_expr)[i] = canonical_expr(begin_i, 0)->s();
++          (*begin_expr)[i] = canonical_expr(begin_raw, 0)->s();
+         }
+         if (end_expr) {
+-          (*end_expr)[i] = canonical_expr(end_i, 1)->s();
++          (*end_expr)[i] = canonical_expr(end_raw, 1)->s();
+         }
+       }
+       // Update optimization values
+diff --git a/third_party/xla/xla/backends/cpu/codegen/kernel_api_ir_builder.cc b/third_party/xla/xla/backends/cpu/codegen/kernel_api_ir_builder.cc
+index 7f066a9f8c8..fcab7c880ca 100644
+--- a/third_party/xla/xla/backends/cpu/codegen/kernel_api_ir_builder.cc
++++ b/third_party/xla/xla/backends/cpu/codegen/kernel_api_ir_builder.cc
+@@ -364,7 +364,7 @@ llvm::Value* KernelApiIrBuilder::EmitGetBatchDim(llvm::IRBuilderBase& builder,
+   llvm::FunctionCallee printfFunc =
+       module->getOrInsertFunction("printf", printfType);
+   llvm::Value* formatStr =
+-      builder.CreateGlobalStringPtr("Function: %s, Batch size is : %d!\n");
++      builder.CreateGlobalStringPtr("Function: %s, Batch size is : %lld!\n");
+   builder.CreateCall(printfFunc, {formatStr, funcNameStr, bdim_value});
+ #endif
+ 
+diff --git a/third_party/xla/xla/hlo/builder/value_inference.cc b/third_party/xla/xla/hlo/builder/value_inference.cc
+index 9fd168a1636..6d72d725e97 100644
+--- a/third_party/xla/xla/hlo/builder/value_inference.cc
++++ b/third_party/xla/xla/hlo/builder/value_inference.cc
+@@ -795,6 +795,26 @@ absl::StatusOr<PostorderDFSNode> PostorderDFSVisitor::AnalyzeUpperBound(
+             return Literal::CreateFromProto(root->literal());
+           }
+         });
++      } else if (root->custom_call_target() == "GetExpressionValue") {
++        return PostorderDFSNode()
++            .AddDependency(root->operand_ids(0),
++                           PostorderDFSNodeType::kConstantUpperBound,
++                           InferenceContext({}, {}))
++            .AddVisit([](Literal carrier) -> absl::StatusOr<Literal> {
++              if (carrier.shape().dimensions_size() != 1 ||
++                  carrier.element_count() != 1) {
++                return InvalidArgument(
++                    "GetExpressionValue carrier must be rank-1 with one "
++                    "element, got %s",
++                    carrier.shape().ToString());
++              }
++              if (carrier.shape().element_type() != S32) {
++                return InvalidArgument(
++                    "GetExpressionValue carrier must be s32, got %s",
++                    carrier.shape().ToString());
++              }
++              return LiteralUtil::CreateR0<int32_t>(carrier.Get<int32_t>({0}));
++            });
+       } else if (root->custom_call_target() == "Sharding") {
+         return PostorderDFSNode()
+             .AddDependency(root->operand_ids(0),
+@@ -975,6 +995,14 @@ absl::StatusOr<PostorderDFSNode> PostorderDFSVisitor::AnalyzeConstant(
+             return Literal::CreateFromProto(root->literal());
+           }
+         });
++      } else if (root->custom_call_target() == "GetExpressionValue") {
++        return PostorderDFSNode().AddVisit(
++            [root, context](absl::Span<Literal>) -> absl::StatusOr<Literal> {
++              TF_ASSIGN_OR_RETURN(Shape root_shape,
++                                  Shape::FromProto(root->shape()));
++              return CreateGarbageLiteral(
++                  ShapeUtil::GetSubshape(root_shape, context.shape_index));
++            });
+       } else if (root->custom_call_target() == "Sharding") {
+         return PostorderDFSNode()
+             .AddDependency(root->operand_ids(0),
+@@ -1508,6 +1536,16 @@ absl::StatusOr<PostorderDFSNode> PostorderDFSVisitor::AnalyzeIsDynamic(
+             }
+           }
+         });
++      } else if (root->custom_call_target() == "GetExpressionValue") {
++        return PostorderDFSNode().AddVisit(
++            [type, root]() -> absl::StatusOr<Literal> {
++              TF_ASSIGN_OR_RETURN(Shape root_shape,
++                                  Shape::FromProto(root->shape()));
++              if (type == PostorderDFSNodeType::kValueIsDynamic) {
++                return CreatePredLiteral(true, root_shape);
++              }
++              return CreatePredLiteral(false, root_shape);
++            });
+       } else if (root->custom_call_target() == "Sharding") {
+         return result.AddVisit([](Literal operand) { return operand; });
+       } else {
+diff --git a/third_party/xla/xla/hlo/builder/xla_builder.cc b/third_party/xla/xla/hlo/builder/xla_builder.cc
+index c975190818c..f299da6df69 100644
+--- a/third_party/xla/xla/hlo/builder/xla_builder.cc
++++ b/third_party/xla/xla/hlo/builder/xla_builder.cc
+@@ -4687,6 +4687,15 @@ XlaOp XlaBuilder::GetDimensionSize(XlaOp operand, int64_t dimension) {
+     TF_ASSIGN_OR_RETURN(const Shape* operand_shape, GetShapePtr(operand));
+     TF_ASSIGN_OR_RETURN(Shape shape, ShapeInference::InferGetDimensionSizeShape(
+                                          *operand_shape, dimension));
++    DynExpr* dim_expr = operand_shape->expressions(dimension);
++    if (dim_expr != nullptr && dim_expr->is_dynamic()) {
++      // Carry the padded static dimension as the operand value so value
++      // inference can treat it as an upper bound for GetExpressionValue.
++      XlaOp dim_bound =
++          ConstantR0<int32_t>(this, operand_shape->dimensions(dimension));
++      XlaOp expr_carrier = Broadcast(dim_bound, {1}, {dim_expr});
++      return GetExpressionValue(expr_carrier);
++    }
+     // Calling GetDimensionSize on a static dimension returns a constant
+     // instruction.
+     if (operand_shape->is_static_dimension(dimension)) {
+@@ -6496,9 +6505,9 @@ XlaOp GetDimensionSize(const XlaOp operand, int64_t dimension) {
+   return operand.builder()->GetDimensionSize(operand, dimension);
+ }
+ 
+-XlaOp GetOuterBatchValue(XlaOp operand) {
++XlaOp GetExpressionValue(XlaOp operand) {
+   XlaBuilder* builder = operand.builder();
+-  return CustomCall(builder, "GetOuterBatchValue", {operand},
++  return CustomCall(builder, "GetExpressionValue", {operand},
+                              ShapeUtil::MakeShape(S32, {}), "", false, {},
+                              nullptr, CustomCallSchedule::SCHEDULE_NONE,
+                              CustomCallApiVersion::API_VERSION_ORIGINAL);
+diff --git a/third_party/xla/xla/hlo/builder/xla_builder.h b/third_party/xla/xla/hlo/builder/xla_builder.h
+index 09f1058635d..b05f2271a05 100644
+--- a/third_party/xla/xla/hlo/builder/xla_builder.h
++++ b/third_party/xla/xla/hlo/builder/xla_builder.h
+@@ -3282,7 +3282,7 @@ XlaOp BatchNormGrad(XlaOp operand, XlaOp scale, XlaOp batch_mean,
+ // array shaped.
+ XlaOp GetDimensionSize(XlaOp operand, int64_t dimension);
+ 
+-XlaOp GetOuterBatchValue(XlaOp operand);
++XlaOp GetExpressionValue(XlaOp operand);
+ 
+ // Sets the size of the given dimension of the operand. The operand must be
+ // array shaped.  The result will have the same shape as the operand, but the
+diff --git a/third_party/xla/xla/hlo/transforms/simplifiers/BUILD b/third_party/xla/xla/hlo/transforms/simplifiers/BUILD
+index af73e4b2079..9a6cb03ae5c 100644
+--- a/third_party/xla/xla/hlo/transforms/simplifiers/BUILD
++++ b/third_party/xla/xla/hlo/transforms/simplifiers/BUILD
+@@ -958,6 +958,7 @@ cc_library(
+         "@com_google_absl//absl/log:check",
+         "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/strings",
+         "@com_google_absl//absl/strings:str_format",
+         "@com_google_absl//absl/strings:string_view",
+         "@com_google_absl//absl/time",
+diff --git a/third_party/xla/xla/hlo/transforms/simplifiers/hlo_constant_folding.cc b/third_party/xla/xla/hlo/transforms/simplifiers/hlo_constant_folding.cc
+index ccc7b2cbc1a..dd6fe01cdb0 100644
+--- a/third_party/xla/xla/hlo/transforms/simplifiers/hlo_constant_folding.cc
++++ b/third_party/xla/xla/hlo/transforms/simplifiers/hlo_constant_folding.cc
+@@ -29,6 +29,7 @@ limitations under the License.
+ #include "absl/log/log.h"
+ #include "absl/status/status.h"
+ #include "absl/strings/str_format.h"
++#include "absl/strings/str_join.h"
+ #include "absl/strings/string_view.h"
+ #include "absl/time/time.h"
+ #include "xla/hlo/evaluator/hlo_evaluator.h"
+@@ -308,6 +309,101 @@ absl::StatusOr<bool> HloConstantFolding::Run(
+       if (!IsFoldable(instruction, level_, is_foldable_computation)) {
+         continue;
+       }
++
++      // Don't fold across async execution thread if it's not supposed to be
++      // changed by this pass.
++      if (instruction->IsAsynchronous() &&
++          instruction->async_execution_thread() !=
++              instruction->parent()->execution_thread()) {
++        continue;
++      }
++
++      // Do not fold FFT. Evaluating it may significantly increase compile time.
++      if (instruction->opcode() == HloOpcode::kFft) {
++        continue;
++      }
++
++      // Skip while loops as they can significantly increase compile times.
++      if (level_ == Level::kDefault &&
++          instruction->opcode() == HloOpcode::kWhile) {
++        continue;
++      }
++
++      bool source_has_dynamic_constant_marker = false;
++      std::vector<std::string> marked_constant_operands;
++      for (const HloInstruction* operand : instruction->operands()) {
++        if (operand->opcode() != HloOpcode::kConstant ||
++            !operand->has_frontend_attributes()) {
++          continue;
++        }
++        const auto& attrs = operand->frontend_attributes().map();
++        auto it = attrs.find("dynamic_constant_index");
++        if (it == attrs.end()) {
++          continue;
++        }
++        source_has_dynamic_constant_marker = true;
++        marked_constant_operands.push_back(absl::StrFormat(
++            "%s:index=%s literal=%s", operand->name(), it->second,
++            operand->literal().ToString()));
++      }
++      if (source_has_dynamic_constant_marker) {
++        VLOG(1) << "Skipping HloConstantFolding for " << instruction->name()
++                << " (" << HloOpcodeString(instruction->opcode())
++                << ") because source constant operands carry "
++                   "dynamic_constant_index";
++        VLOG(1) << "Marked constant operands: "
++                << absl::StrJoin(marked_constant_operands, ", ");
++        continue;
++      }
++
++      // Check for instructions that we can't fold even if they appear inside of
++      // a subcomputation (e.g. a kCall).
++      if (IsOrContainsIllegalInstr(instruction)) {
++        continue;
++      }
++
++      // Don't constant-fold side-effecting instructions or instructions which
++      // contain side-effecting instructions.
++      if (instruction->HasSideEffect()) {
++        continue;
++      }
++
++      // Skip constant folding for instructions that cannot be safely removed.
++      if (!computation->IsSafelyRemovable(instruction)) {
++        continue;
++      }
++
++      if (instruction->opcode() == HloOpcode::kPad &&
++          instruction->operand(0)->opcode() == HloOpcode::kBroadcast &&
++          instruction->operand(1)->opcode() == HloOpcode::kConstant) {
++        // Reduce the compile time by skipping the constant folding of pad
++        // instruction with broadcast operand. With 45m shape limit the compile
++        // time could be more than 30 seconds. According to the current
++        // benchmarks it does not affect the performance.
++        continue;
++      }
++
++      // Don't constant fold unless output and operand sizes are small.
++      if (level_ == Level::kDefault && instruction->shape().IsArray()) {
++        int64_t elements_in_operands = 0;
++        for (HloInstruction* operand : instruction->operands()) {
++          if (operand->shape().IsArray()) {
++            elements_in_operands += ShapeUtil::ElementsIn(operand->shape());
++          }
++        }
++        int64_t elements_in_constant =
++            ShapeUtil::ElementsIn(instruction->shape());
++
++        static const int64_t kMaximumConstantSizeElements = 45 * 1000 * 1000;
++        if (std::max(elements_in_constant, elements_in_operands) >
++            kMaximumConstantSizeElements) {
++          VLOG(2) << "Ignore constant folding: result shape size is "
++                  << elements_in_constant << " total size of arguments is "
++                  << elements_in_operands;
++          continue;
++        }
++      }
++
+       VLOG(5) << "Constant folding: " << instruction->ToString();
+ 
+       absl::Duration slow_timeout =
+@@ -355,6 +451,17 @@ absl::StatusOr<bool> HloConstantFolding::Run(
+       changed = true;
+       HloInstruction* new_constant = instruction->AddInstruction(
+           HloInstruction::CreateConstant(std::move(result)));
++      VLOG(1) << "HloConstantFolding created constant from "
++              << instruction->name() << " ("
++              << HloOpcodeString(instruction->opcode())
++              << "), source_has_dynamic_constant_marker="
++              << source_has_dynamic_constant_marker;
++      if (!marked_constant_operands.empty()) {
++        VLOG(1) << "Marked constant operands: "
++                << absl::StrJoin(marked_constant_operands, ", ");
++      }
++      VLOG(1) << "Folded constant literal -> "
++              << new_constant->literal().ToString();
+       if (new_constant->shape().has_layout()) {
+         // Update element_size_in_bits on the new instruction's layout. Literals
+         // always have element_size_in_bits set to 0, and CreateConstant copies
+diff --git a/third_party/xla/xla/service/BUILD b/third_party/xla/xla/service/BUILD
+index 6c5eddf8627..b263f8d519c 100644
+--- a/third_party/xla/xla/service/BUILD
++++ b/third_party/xla/xla/service/BUILD
+@@ -137,34 +137,23 @@ cc_library(
+ )
+ 
+ cc_library(
+-    name = "outer_dimension_propagation",
+-    srcs = ["outer_dimension_propagation.cc"],
+-    hdrs = ["outer_dimension_propagation.h"],
+-    deps = [
+-        "hlo_proto_util",
+-        "//xla/hlo/ir:hlo",
+-        "//xla/hlo/pass:hlo_pass",
+-        "@com_google_absl//absl/container:flat_hash_set",
+-        "@com_google_absl//absl/status",
+-        "@com_google_absl//absl/status:statusor",
+-        "@com_google_absl//absl/strings",
+-        "@local_tsl//tsl/platform:statusor",
+-    ],
+-)
+-
+ cc_library(
+-    name = "get_outer_batch_value_simplifier",
+-    srcs = ["get_outer_batch_value_simplifier.cc"],
+-    hdrs = ["get_outer_batch_value_simplifier.h"],
++    name = "dynamic_constant_rewriter",
++    srcs = ["dynamic_constant_rewriter.cc"],
++    hdrs = ["dynamic_constant_rewriter.h"],
+     deps = [
+-        "hlo_proto_util",
++        "//xla:literal_util",
++        "//xla:shape_util",
++        "//xla:status_macros",
+         "//xla/hlo/ir:hlo",
+         "//xla/hlo/pass:hlo_pass",
+         "@com_google_absl//absl/container:flat_hash_set",
++        "@com_google_absl//absl/log",
+         "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:statusor",
+         "@com_google_absl//absl/strings",
+-        "@local_tsl//tsl/platform:statusor",
++        "@local_tsl//tsl/platform:errors",
++        "@local_tsl//tsl/platform:protobuf",
+     ],
+ )
+ 
+diff --git a/third_party/xla/xla/service/cpu/BUILD b/third_party/xla/xla/service/cpu/BUILD
+index 2f6e14d9a09..aa782cac58d 100644
+--- a/third_party/xla/xla/service/cpu/BUILD
++++ b/third_party/xla/xla/service/cpu/BUILD
+@@ -287,8 +287,12 @@ cc_library(
+         "//xla/mlir_hlo:all_passes",
+         "//xla/mlir_hlo:transforms_passes",
+         "//xla/service:all_reduce_promotion",
++<<<<<<< HEAD
++=======
++        "//xla/service:dynamic_constant_rewriter",
+         "//xla/service:outer_dimension_propagation",
+-        "//xla/service:get_outer_batch_value_simplifier",
++        "//xla/service:get_expression_value_simplifier",
++>>>>>>> f6c963e2683 (Add HLO pass to rewrite marked dynamic constants)
+         "//xla/service:all_to_all_decomposer",
+         "//xla/service:batched_gather_scatter_normalizer",
+         "//xla/service:batchnorm_expander",
+diff --git a/third_party/xla/xla/service/cpu/cpu_compiler.cc b/third_party/xla/xla/service/cpu/cpu_compiler.cc
+index e84d6867aff..18a309d6df1 100644
+--- a/third_party/xla/xla/service/cpu/cpu_compiler.cc
++++ b/third_party/xla/xla/service/cpu/cpu_compiler.cc
+@@ -154,8 +154,12 @@ limitations under the License.
+ #include "xla/map_util.h"
+ #include "xla/mlir_hlo/transforms/passes.h"
+ #include "xla/service/all_reduce_promotion.h"
++<<<<<<< HEAD
++=======
++#include "xla/service/dynamic_constant_rewriter.h"
++#include "xla/service/get_expression_value_simplifier.h"
+ #include "xla/service/outer_dimension_propagation.h"
+-#include "xla/service/get_outer_batch_value_simplifier.h"
++>>>>>>> f6c963e2683 (Add HLO pass to rewrite marked dynamic constants)
+ #include "xla/service/all_to_all_decomposer.h"
+ #include "xla/service/batched_gather_scatter_normalizer.h"
+ #include "xla/service/batchnorm_expander.h"
+@@ -501,6 +505,7 @@ std::unique_ptr<HloPassFix<HloPassPipeline>> CreateSimplificationPipeline(
+       options::FoldAllConstants(module->config())
+           ? HloConstantFolding::Level::kAggressive
+           : HloConstantFolding::Level::kDefault);
++  pipeline->AddPass<DynamicConstantRewriter>();
+   pipeline->AddPass<ConditionalSimplifier>();
+ 
+   return pipeline;
+@@ -965,8 +970,6 @@ absl::Status CpuCompiler::RunHloPassesAfterLayoutAssn(
+     pipeline.AddPass<SmallWhileLoopHoistingPass>(byte_threshold);
+   }
+ 
+-  // pipeline.AddPass<OuterDimensionPropagationPass>();
+-  // pipeline.AddPass<GetOuterBatchValueSimplifier>();
+   pipeline.AddPass<HloDCE>();
+   return pipeline.Run(module).status();
+ }
+diff --git a/third_party/xla/xla/service/cpu/cpu_executable.cc b/third_party/xla/xla/service/cpu/cpu_executable.cc
+index 31d6ba685ad..0ac0ee3d349 100644
+--- a/third_party/xla/xla/service/cpu/cpu_executable.cc
++++ b/third_party/xla/xla/service/cpu/cpu_executable.cc
+@@ -188,7 +188,7 @@ static absl::StatusOr<MaybeOwningDeviceMemory> MemoryForAllocation(
+         se::OwningDeviceMemory padded,
+         memory_allocator->Allocate(device_ordinal, compiled_bytes));
+     
+-    void* dst = padded-> opaque();
++    void* dst = padded->opaque();
+     void* src = param_mem.opaque();
+ 
+     std::memcpy(dst, src, runtime_bytes);
+diff --git a/third_party/xla/xla/service/cpu/dot_op_emitter.cc b/third_party/xla/xla/service/cpu/dot_op_emitter.cc
+index f4a7056ff46..d9e27daecfa 100644
+--- a/third_party/xla/xla/service/cpu/dot_op_emitter.cc
++++ b/third_party/xla/xla/service/cpu/dot_op_emitter.cc
+@@ -164,6 +164,27 @@ bool CanEmitTiledLlvmIrGemm(
+   return true;
+ }
+ 
++bool HasDynamicMatmulDims(const DotInfo& dot_info) {
++  const Shape& lhs_shape = dot_info.lhs_shape;
++  const Shape& rhs_shape = dot_info.rhs_shape;
++  const DotDimensionNumbers& dim_nums = dot_info.dim_nums;
++
++  DynExpr* m_expr = lhs_shape.dimensions().size() <= 1
++                        ? DynExpr::one
++                        : lhs_shape.expressions(
++                              1LL - dim_nums.lhs_contracting_dimensions(0));
++  DynExpr* k_expr =
++      lhs_shape.expressions(dim_nums.lhs_contracting_dimensions(0));
++  DynExpr* n_expr = rhs_shape.dimensions().size() <= 1
++                        ? DynExpr::one
++                        : rhs_shape.expressions(
++                              1LL - dim_nums.rhs_contracting_dimensions(0));
++
++  return (m_expr != nullptr && m_expr->is_dynamic()) ||
++         (k_expr != nullptr && k_expr->is_dynamic()) ||
++         (n_expr != nullptr && n_expr->is_dynamic());
++}
++
+ // Returns dot implementation strategy for non-batch dot operations.
+ DotImplementationStrategy GetNonBatchDotImplementationStrategy(
+     const HloModuleConfig& config, const DotInfo& dot_info,
+@@ -171,15 +192,16 @@ DotImplementationStrategy GetNonBatchDotImplementationStrategy(
+     bool allow_runtime_calls) {
+   PrimitiveType element_type = dot_info.result_shape.element_type();
+ 
+-  // Force Eigen all the time.
+-  return DotImplementationStrategy::kEigen;
+-
+   // Batched dot either handled by a runtime call or expanded into a sequence
+   // of non-batch dot operations.
+   DCHECK(dot_info.dim_nums.lhs_batch_dimensions_size() == 0 &&
+          dot_info.dim_nums.rhs_batch_dimensions_size() == 0)
+       << "Dot operations must be non-batch";
+ 
++  if (HasDynamicMatmulDims(dot_info)) {
++    return DotImplementationStrategy::kEigen;
++  }
++
+   // Any Matrix-Vector product of floating point or integral type, or
+   // a transpose-dot fusion of the same can be lowered to a tiled LLVM
+   // IR implementation.
+@@ -992,18 +1014,28 @@ absl::Status DotOpEmitter::EmitCallToBatchRuntime() {
+ 
+   if (!mat_mult_dims.lhs_column_major) {
+     std::swap(mat_mult_dims.m, mat_mult_dims.n);
++    std::swap(mat_mult_dims.m_expr, mat_mult_dims.n_expr);
+     std::swap(lhs, rhs);
+     std::swap(transpose_lhs, transpose_rhs);
+   }
+ 
++  llvm::Value* m_val = xla::llvm_ir::EmitExpression(b_, mat_mult_dims.m_expr);
++  llvm::Value* n_val = xla::llvm_ir::EmitExpression(b_, mat_mult_dims.n_expr);
++  llvm::Value* k_val = xla::llvm_ir::EmitExpression(b_, mat_mult_dims.k_expr);
++  DynExpr* batch_size_expr = lhs_shape.expressions(0);
++  if (batch_size_expr == nullptr) {
++    batch_size_expr = DynExpr::_(lhs_shape.dimensions(0));
++  }
++  llvm::Value* batch_size_val =
++      xla::llvm_ir::EmitExpression(b_, batch_size_expr);
++
+   VLOG(1) << "Batch dot emitted with runtime:" << fn_name;
+ 
+   b_->CreateCall(
+       matmul_func,
+       {executable_run_options_value_, target_array_.GetBasePointer(),
+-       lhs->GetBasePointer(), rhs->GetBasePointer(),
+-       b_->getInt64(mat_mult_dims.m), b_->getInt64(mat_mult_dims.n),
+-       b_->getInt64(mat_mult_dims.k), b_->getInt64(lhs_shape.dimensions(0)),
++       lhs->GetBasePointer(), rhs->GetBasePointer(), m_val, n_val, k_val,
++       batch_size_val,
+        b_->getInt32(static_cast<uint32_t>(transpose_lhs)),
+        b_->getInt32(static_cast<uint32_t>(transpose_rhs))});
+   return absl::OkStatus();
+diff --git a/third_party/xla/xla/service/cpu/ir_emitter.cc b/third_party/xla/xla/service/cpu/ir_emitter.cc
+index 52c567aec3f..f6d095e4be5 100644
+--- a/third_party/xla/xla/service/cpu/ir_emitter.cc
++++ b/third_party/xla/xla/service/cpu/ir_emitter.cc
+@@ -2365,7 +2365,7 @@ absl::Status IrEmitter::HandleSliceToDynamic(HloInstruction* hlo) {
+   return EmitSliceToDynamic(hlo, source_arrays, target_array);
+ }
+ 
+-absl::Status IrEmitter::HandleOuterBatchValue(HloInstruction* hlo) {
++absl::Status IrEmitter::HandleShapeExprValue(HloInstruction* hlo) {
+   TF_RETURN_IF_ERROR(EmitTargetAddressForOp(hlo));
+ 
+   llvm_ir::IrArray out_array = GetIrArrayFor(hlo);
+@@ -2831,8 +2831,8 @@ absl::Status IrEmitter::HandleOneDnnSoftmax(HloInstruction* custom_call) {
+ #endif  // INTEL_MKL
+ 
+ absl::Status IrEmitter::HandleCustomCall(HloInstruction* custom_call) {
+-  if (custom_call->custom_call_target() == "GetOuterBatchValue") {
+-    return HandleOuterBatchValue(custom_call);
++  if (custom_call->custom_call_target() == "GetExpressionValue") {
++    return HandleShapeExprValue(custom_call);
+   }
+ 
+   if (custom_call->custom_call_target() == "PadToStatic") {
+diff --git a/third_party/xla/xla/service/cpu/ir_emitter.h b/third_party/xla/xla/service/cpu/ir_emitter.h
+index 4d4af3805e7..f4069fdabec 100644
+--- a/third_party/xla/xla/service/cpu/ir_emitter.h
++++ b/third_party/xla/xla/service/cpu/ir_emitter.h
+@@ -332,7 +332,7 @@ class IrEmitter : public DfsHloVisitorWithDefault,
+ 
+  private:
+   absl::Status HandleSliceToDynamic(HloInstruction* hlo);
+-  absl::Status HandleOuterBatchValue(HloInstruction* hlo);
++  absl::Status HandleShapeExprValue(HloInstruction* hlo);
+   absl::Status HandlePadToStatic(HloInstruction* hlo);
+   absl::Status HandleTopK(HloInstruction* hlo) override;
+   absl::Status HandleAllReduceSingleReplica(HloInstruction* crs);
+diff --git a/third_party/xla/xla/service/cpu/ir_emitter2.cc b/third_party/xla/xla/service/cpu/ir_emitter2.cc
+index 60564ef81f2..64e897f4fee 100644
+--- a/third_party/xla/xla/service/cpu/ir_emitter2.cc
++++ b/third_party/xla/xla/service/cpu/ir_emitter2.cc
+@@ -196,8 +196,8 @@ absl::StatusOr<IrEmitter2::KernelInfo> IrEmitter2::EmitPadHostKernel(
+ }
+ 
+ absl::StatusOr<IrEmitter2::KernelInfo>
+-IrEmitter2::EmitGetOuterBatchValueHostKernel(const HloInstruction* getBatch) {
+-  VLOG(2) << "Emit GetOuterBatchValue host kernel: " << getBatch->name();
++IrEmitter2::EmitGetExpressionValueHostKernel(const HloInstruction* getBatch) {
++  VLOG(2) << "Emit GetExpressionValue host kernel: " << getBatch->name();
+ 
+   TF_ASSIGN_OR_RETURN(KernelPrototype kernel_prototype,
+                       EmitKernelPrototype(getBatch));
+diff --git a/third_party/xla/xla/service/cpu/ir_emitter2.h b/third_party/xla/xla/service/cpu/ir_emitter2.h
+index 2a0b98d5856..8c493a16462 100644
+--- a/third_party/xla/xla/service/cpu/ir_emitter2.h
++++ b/third_party/xla/xla/service/cpu/ir_emitter2.h
+@@ -113,7 +113,7 @@ class IrEmitter2 {
+   // Emits a host kernel for the pad instruction.
+   absl::StatusOr<KernelInfo> EmitPadHostKernel(const HloInstruction* pad);
+ 
+-  absl::StatusOr<KernelInfo> EmitGetOuterBatchValueHostKernel(
++  absl::StatusOr<KernelInfo> EmitGetExpressionValueHostKernel(
+       const HloInstruction* getBatch);
+ 
+   // Emits a host kernel for the given fusion instruction.
+diff --git a/third_party/xla/xla/service/cpu/thunk_emitter.cc b/third_party/xla/xla/service/cpu/thunk_emitter.cc
+index 1d435376323..c629be61445 100644
+--- a/third_party/xla/xla/service/cpu/thunk_emitter.cc
++++ b/third_party/xla/xla/service/cpu/thunk_emitter.cc
+@@ -1269,8 +1269,8 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCustomCallThunk(
+     return EmitTopKThunk(custom_call);
+   } else if (custom_call_target == "SliceToDynamic") {
+     return EmitSliceToDynamicThunk(instruction);
+-  } else if (custom_call_target == "GetOuterBatchValue") {
+-    return EmitGetOuterBatchValueThunk(instruction);
++  } else if (custom_call_target == "GetExpressionValue") {
++    return EmitGetExpressionValueThunk(instruction);
+   }
+ 
+   // Check the API version.
+@@ -1313,14 +1313,14 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitSliceToDynamicThunk(
+       /*min_alignment=*/cpu_function_runtime::MinAlign());
+ }
+ 
+-absl::StatusOr<ThunkSequence> ThunkEmitter::EmitGetOuterBatchValueThunk(
++absl::StatusOr<ThunkSequence> ThunkEmitter::EmitGetExpressionValueThunk(
+     const HloInstruction* instruction) {
+-  VLOG(2) << "Handling GetOuterBatchValue for instruction: "
+-            << instruction->ToString();
++  VLOG(2) << "Handling GetExpressionValue for instruction: "
++          << instruction->ToString();
+   const HloCustomCallInstruction* custom_call =
+       Cast<HloCustomCallInstruction>(instruction);
+   TF_ASSIGN_OR_RETURN(
+-      auto kernel, ir_emitter_.EmitGetOuterBatchValueHostKernel(custom_call));
++      auto kernel, ir_emitter_.EmitGetExpressionValueHostKernel(custom_call));
+   TF_ASSIGN_OR_RETURN(auto result_buffer,
+                       GetHostKernelAllocationSlices(instruction));
+   return MakeKernelThunkSequence(
+diff --git a/third_party/xla/xla/service/cpu/thunk_emitter.h b/third_party/xla/xla/service/cpu/thunk_emitter.h
+index 4b2031424fa..ef7b17799f4 100644
+--- a/third_party/xla/xla/service/cpu/thunk_emitter.h
++++ b/third_party/xla/xla/service/cpu/thunk_emitter.h
+@@ -196,7 +196,7 @@ class ThunkEmitter {
+   absl::StatusOr<ThunkSequence> EmitSliceToDynamicThunk(
+       const HloInstruction* instruction);
+ 
+-  absl::StatusOr<ThunkSequence> EmitGetOuterBatchValueThunk(
++  absl::StatusOr<ThunkSequence> EmitGetExpressionValueThunk(
+       const HloInstruction* instruction);
+ 
+   absl::StatusOr<ThunkSequence> EmitTopKThunk(
+diff --git a/third_party/xla/xla/service/dynamic_constant_rewriter.cc b/third_party/xla/xla/service/dynamic_constant_rewriter.cc
+new file mode 100644
+index 00000000000..d8b89dc7218
+--- /dev/null
++++ b/third_party/xla/xla/service/dynamic_constant_rewriter.cc
+@@ -0,0 +1,192 @@
++#include "xla/service/dynamic_constant_rewriter.h"
++
++#include <cstdint>
++#include <limits>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "absl/container/flat_hash_set.h"
++#include "absl/log/log.h"
++#include "absl/status/statusor.h"
++#include "absl/strings/numbers.h"
++#include "absl/strings/string_view.h"
++#include "tsl/platform/protobuf.h"
++#include "xla/hlo/ir/hlo_computation.h"
++#include "xla/hlo/ir/hlo_instruction.h"
++#include "xla/hlo/ir/hlo_module.h"
++#include "xla/hlo/ir/hlo_opcode.h"
++#include "xla/literal_util.h"
++#include "xla/shape.h"
++#include "xla/shape_util.h"
++#include "xla/status_macros.h"
++#include "tsl/platform/errors.h"
++
++namespace xla {
++namespace {
++
++DynExpr* DynExprFromProto(const ExpressionProto& proto) {
++  switch (proto.node_type_case()) {
++    case ExpressionProto::kConstantValue:
++      return DynExpr::_(proto.constant_value());
++    case ExpressionProto::kVariableId:
++      return DynExpr::V(proto.variable_id());
++    case ExpressionProto::kAddNode: {
++      const auto& add = proto.add_node();
++      return new Add(DynExprFromProto(add.lhs()), DynExprFromProto(add.rhs()));
++    }
++    case ExpressionProto::kSubNode: {
++      const auto& sub = proto.sub_node();
++      return new Sub(DynExprFromProto(sub.lhs()), DynExprFromProto(sub.rhs()));
++    }
++    case ExpressionProto::kMulNode: {
++      const auto& mul = proto.mul_node();
++      return new Mul(DynExprFromProto(mul.lhs()), DynExprFromProto(mul.rhs()));
++    }
++    case ExpressionProto::kDivNode: {
++      const auto& div = proto.div_node();
++      return new Div(DynExprFromProto(div.lhs()), DynExprFromProto(div.rhs()));
++    }
++    case ExpressionProto::NODE_TYPE_NOT_SET:
++    default:
++      return nullptr;
++  }
++}
++
++absl::StatusOr<HloInstruction*> BuildDynamicConstantReplacement(
++    HloInstruction* constant_instr) {
++  TF_RET_CHECK(constant_instr->opcode() == HloOpcode::kConstant);
++  TF_RET_CHECK(constant_instr->has_frontend_attributes());
++
++  const auto& attrs = constant_instr->frontend_attributes().map();
++  auto index_it = attrs.find("dynamic_constant_index");
++  auto expr_it = attrs.find("dynamic_constant_expr");
++  TF_RET_CHECK(index_it != attrs.end());
++  TF_RET_CHECK(expr_it != attrs.end());
++
++  int64_t dynamic_index;
++  TF_RET_CHECK(absl::SimpleAtoi(index_it->second, &dynamic_index))
++      << "Failed to parse dynamic_constant_index=" << index_it->second;
++
++  ExpressionProto expr_proto;
++  TF_RET_CHECK(tsl::protobuf::TextFormat::ParseFromString(expr_it->second,
++                                                          &expr_proto))
++      << "Failed to parse dynamic_constant_expr=" << expr_it->second;
++  DynExpr* expr = DynExprFromProto(expr_proto);
++  TF_RET_CHECK(expr != nullptr);
++
++  const Shape& shape = constant_instr->shape();
++  TF_RET_CHECK(shape.IsArray());
++  TF_RET_CHECK(shape.element_type() == S32 || shape.element_type() == S64)
++      << "Only s32/s64 marked constants are supported";
++  TF_RET_CHECK(shape.dimensions_size() <= 1)
++      << "Only scalar and rank-1 marked constants are supported";
++
++  int64_t carrier_bound;
++  if (shape.dimensions_size() == 0) {
++    dynamic_index = 0;
++    carrier_bound = shape.element_type() == S32
++                        ? constant_instr->literal().GetFirstElement<int32_t>()
++                        : constant_instr->literal().GetFirstElement<int64_t>();
++  } else {
++    TF_RET_CHECK(dynamic_index >= 0 && dynamic_index < shape.dimensions(0))
++        << "dynamic_constant_index=" << dynamic_index
++        << " out of bounds for shape " << shape.ToString();
++    carrier_bound = shape.element_type() == S32
++                        ? constant_instr->literal().data<int32_t>()[dynamic_index]
++                        : constant_instr->literal().data<int64_t>()[dynamic_index];
++  }
++
++  TF_RET_CHECK(carrier_bound <= std::numeric_limits<int32_t>::max() &&
++               carrier_bound >= std::numeric_limits<int32_t>::min())
++      << "GetExpressionValue carriers must fit in s32, got " << carrier_bound;
++
++  HloComputation* computation = constant_instr->parent();
++  Shape carrier_shape = ShapeUtil::MakeShape(S32, {1});
++  carrier_shape.set_expression(0, expr);
++  HloInstruction* carrier = computation->AddInstruction(
++      HloInstruction::CreateConstant(
++          LiteralUtil::CreateR1<int32_t>(
++              {static_cast<int32_t>(carrier_bound)})));
++  *carrier->mutable_shape() = carrier_shape;
++
++  HloInstruction* runtime_value = computation->AddInstruction(
++      HloInstruction::CreateCustomCall(
++          ShapeUtil::MakeShape(S32, {}), {carrier}, "GetExpressionValue"));
++  if (shape.element_type() == S64) {
++    runtime_value = computation->AddInstruction(HloInstruction::CreateConvert(
++        ShapeUtil::MakeShape(S64, {}), runtime_value));
++  }
++
++  if (shape.dimensions_size() == 0) {
++    return runtime_value;
++  }
++
++  HloInstruction* base_constant =
++      computation->AddInstruction(constant_instr->Clone());
++  base_constant->erase_frontend_attribute("dynamic_constant_index");
++  base_constant->erase_frontend_attribute("dynamic_constant_expr");
++  Shape update_shape = ShapeUtil::MakeShape(shape.element_type(), {1});
++  HloInstruction* update = computation->AddInstruction(
++      HloInstruction::CreateReshape(update_shape, runtime_value));
++  HloInstruction* start_index = computation->AddInstruction(
++      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(
++          static_cast<int32_t>(dynamic_index))));
++  return computation->AddInstruction(HloInstruction::CreateDynamicUpdateSlice(
++      shape, base_constant, update, {start_index}));
++}
++
++bool IsMarkedDynamicConstant(const HloInstruction* instr) {
++  return instr->opcode() == HloOpcode::kConstant &&
++         instr->has_frontend_attributes() &&
++         instr->get_frontend_attribute("dynamic_constant_index").has_value() &&
++         instr->get_frontend_attribute("dynamic_constant_expr").has_value();
++}
++
++}  // namespace
++
++absl::StatusOr<bool> DynamicConstantRewriter::Run(
++    HloModule* module,
++    const absl::flat_hash_set<absl::string_view>& execution_threads) {
++  bool changed = false;
++  for (HloComputation* computation :
++       module->MakeNonfusionComputations(execution_threads)) {
++    std::vector<HloInstruction*> marked_constants;
++    for (HloInstruction* instruction : computation->MakeInstructionPostOrder()) {
++      if (instruction->opcode() == HloOpcode::kConstant) {
++        const bool is_marked = IsMarkedDynamicConstant(instruction);
++        VLOG(1) << "DynamicConstantRewriter sees constant "
++                << instruction->name() << " shape="
++                << instruction->shape().ToString()
++                << " literal=" << instruction->literal().ToString()
++                << " marked=" << is_marked;
++        if (is_marked) {
++          VLOG(1) << "  dynamic_constant_index="
++                  << *instruction->get_frontend_attribute(
++                         "dynamic_constant_index")
++                  << " dynamic_constant_expr="
++                  << *instruction->get_frontend_attribute(
++                         "dynamic_constant_expr");
++          marked_constants.push_back(instruction);
++        }
++      }
++    }
++
++    for (HloInstruction* constant_instr : marked_constants) {
++      if (constant_instr->IsDead()) {
++        continue;
++      }
++      TF_ASSIGN_OR_RETURN(HloInstruction * replacement,
++                          BuildDynamicConstantReplacement(constant_instr));
++      VLOG(1) << "Rewriting marked constant " << constant_instr->name()
++              << " into " << replacement->name() << " ("
++              << HloOpcodeString(replacement->opcode()) << ")";
++      TF_RETURN_IF_ERROR(
++          computation->ReplaceInstruction(constant_instr, replacement));
++      changed = true;
++    }
++  }
++  return changed;
++}
++
++}  // namespace xla
+diff --git a/third_party/xla/xla/service/get_outer_batch_value_simplifier.h b/third_party/xla/xla/service/dynamic_constant_rewriter.h
+similarity index 58%
+rename from third_party/xla/xla/service/get_outer_batch_value_simplifier.h
+rename to third_party/xla/xla/service/dynamic_constant_rewriter.h
+index 0bdf3fc2730..55c4dae0529 100644
+--- a/third_party/xla/xla/service/get_outer_batch_value_simplifier.h
++++ b/third_party/xla/xla/service/dynamic_constant_rewriter.h
+@@ -1,27 +1,26 @@
+-#ifndef XLA_SERVICE_CPU_GET_OUTER_BATCH_VALUE_SIMPLIFIER_H_
+-#define XLA_SERVICE_CPU_GET_OUTER_BATCH_VALUE_SIMPLIFIER_H_
++#ifndef XLA_SERVICE_DYNAMIC_CONSTANT_REWRITER_H_
++#define XLA_SERVICE_DYNAMIC_CONSTANT_REWRITER_H_
+ 
+ #include "absl/container/flat_hash_set.h"
+-#include "absl/strings/string_view.h"
+ #include "absl/status/statusor.h"
++#include "absl/strings/string_view.h"
+ #include "xla/hlo/ir/hlo_module.h"
+ #include "xla/hlo/pass/hlo_pass_interface.h"
+ 
+ namespace xla {
+ 
+-class GetOuterBatchValueSimplifier : public HloModulePass {
++class DynamicConstantRewriter : public HloModulePass {
+  public:
+   absl::string_view name() const override {
+-    return "get_outer_batch_value_simplifier";
++    return "dynamic_constant_rewriter";
+   }
+ 
+   using HloPassInterface::Run;
+   absl::StatusOr<bool> Run(
+       HloModule* module,
+-      const absl::flat_hash_set<absl::string_view>& execution_threads
+-  ) override;
++      const absl::flat_hash_set<absl::string_view>& execution_threads) override;
+ };
+ 
+ }  // namespace xla
+ 
+-#endif  // XLA_SERVICE_CPU_GET_OUTER_BATCH_VALUE_SIMPLIFIER_H_
+\ No newline at end of file
++#endif  // XLA_SERVICE_DYNAMIC_CONSTANT_REWRITER_H_
+diff --git a/third_party/xla/xla/service/get_outer_batch_value_simplifier.cc b/third_party/xla/xla/service/get_outer_batch_value_simplifier.cc
+deleted file mode 100644
+index 9c74911d9fe..00000000000
+--- a/third_party/xla/xla/service/get_outer_batch_value_simplifier.cc
++++ /dev/null
+@@ -1,42 +0,0 @@
+-#include "xla/service/get_outer_batch_value_simplifier.h"
+-
+-#include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
+-#include "xla/service/hlo_creation_utils.h"
+-#include "xla/hlo/ir/hlo_instruction.h"
+-#include "xla/hlo/ir/hlo_instructions.h"
+-#include "xla/hlo/ir/hlo_opcode.h"
+-#include "xla/shape_util.h"
+-
+-namespace xla {
+-
+-// Use DfsHloRewriteVisitor to rewrite
+-class GetOuterBatchValueRewriteVisitor : public DfsHloRewriteVisitor {
+- public:
+-  absl::Status HandleCustomCall(HloInstruction* instr) override {
+-    if (instr->custom_call_target() != "GetOuterBatchValue")
+-      return absl::OkStatus();
+-
+-    if (instr->operand_count() != 1) return absl::OkStatus();
+-    const HloInstruction* input = instr->operand(0);
+-    const Shape& in_shape = input->shape();
+-    auto expression = in_shape.expressions(0);
+-
+-    if (expression->is_dynamic()) return absl::OkStatus();
+-
+-    int64_t batch_size = in_shape.dimensions(0);
+-    auto const_instr =
+-        instr->parent()->AddInstruction(HloInstruction::CreateConstant(
+-            LiteralUtil::CreateR0<int32_t>(static_cast<int32_t>(batch_size))));
+-
+-    TF_RETURN_IF_ERROR(ReplaceInstruction(instr, const_instr));
+-    return absl::OkStatus();
+-  }
+-};
+-
+-absl::StatusOr<bool> GetOuterBatchValueSimplifier::Run(
+-    HloModule* module,
+-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+-  return GetOuterBatchValueRewriteVisitor{}.RunOnModule(module,
+-                                                        execution_threads);
+-}
+-}  // namespace xla
+\ No newline at end of file
+diff --git a/third_party/xla/xla/service/llvm_ir/ir_array.cc b/third_party/xla/xla/service/llvm_ir/ir_array.cc
+index a2e4c363939..43686289255 100644
+--- a/third_party/xla/xla/service/llvm_ir/ir_array.cc
++++ b/third_party/xla/xla/service/llvm_ir/ir_array.cc
+@@ -566,16 +566,24 @@ llvm::Value* IrArray::EmitArrayElementAddress(const IrArray::Index& index,
+   // Do not make a dynamic "GEP" if only the first dimension is dynamic since
+   // it's always indiced with 0 (i.e. the dynamic dimension has no impact on the
+   // address computation).
+-  auto expressions = shape_.expressions();
++  std::vector<int64_t> gep_dims;
++  std::vector<DynExpr*> gep_expressions;
++  gep_dims.reserve(shape_.dimensions().size());
++  gep_expressions.reserve(shape_.dimensions().size());
++  for (int64_t i = 0; i < shape_.dimensions().size(); ++i) {
++    int64_t dimension = LayoutUtil::Major(shape_.layout(), i);
++    gep_dims.push_back(shape_.dimensions(dimension));
++    gep_expressions.push_back(shape_.expressions(dimension));
++  }
+   bool dynamic_first_dim =
+-      expressions[0]->is_dynamic() &&
+-      std::all_of(expressions.begin() + 1, expressions.end(),
++      gep_expressions[0]->is_dynamic() &&
++      std::all_of(gep_expressions.begin() + 1, gep_expressions.end(),
+                   [](DynExpr* e) { return e->is_constant(); });
+   if (!dynamic_first_dim && shape_.has_dynamic_expr()) {
+     llvm::Type* element_type =
+         PrimitiveTypeToIrType(shape_.element_type(), b->getContext());
+     return llvm_ir::createDynamicGEP(
+-        b, base_ptr_, gep_indices, shape_.dimensions(), expressions,
++        b, base_ptr_, gep_indices, gep_dims, gep_expressions,
+         element_type, llvm_ir::AsStringRef(name));
+   } else {
+     return b->CreateInBoundsGEP(pointee_type_, base_ptr_, gep_indices,
+diff --git a/third_party/xla/xla/service/llvm_ir/llvm_util.cc b/third_party/xla/xla/service/llvm_ir/llvm_util.cc
+index 177fdb4e630..b36511ad920 100644
+--- a/third_party/xla/xla/service/llvm_ir/llvm_util.cc
++++ b/third_party/xla/xla/service/llvm_ir/llvm_util.cc
+@@ -381,9 +381,7 @@ llvm::Type* ShapeToIrType(const Shape& shape, llvm::LLVMContext& context) {
+   } else if (shape.IsArray()) {
+     auto dimensions = LayoutUtil::MinorToMajor(shape);
+     for (int i = 0; i < dimensions.size(); i++) {
+-      // The MinorToMajor order reverses dimensions...
+-      bool is_dynamic =
+-           shape.expressions(dimensions.size() - 1 - i)->is_dynamic();
++      bool is_dynamic = shape.expressions(dimensions[i])->is_dynamic();
+       int64_t dim_val = is_dynamic ? 0 : shape.dimensions(dimensions[i]);
+       result_type = llvm::ArrayType::get(result_type, dim_val);
+     }
+diff --git a/third_party/xla/xla/service/outer_dimension_propagation.cc b/third_party/xla/xla/service/outer_dimension_propagation.cc
+deleted file mode 100644
+index 2f2c95e475f..00000000000
+--- a/third_party/xla/xla/service/outer_dimension_propagation.cc
++++ /dev/null
+@@ -1,1147 +0,0 @@
+-// Copyright 2024 The TensorFlow Authors
+-//
+-// Refactored OuterDimensionPropagationPass (v8):
+-// - Encapsulates propagation state & logic into OutDimPropagator class.
+-// - Preserves previous multiplier rules and tuple/call/while handling.
+-// - Adds callsite index and small caches to reduce repeated module scans.
+-// - Keeps conservative semantics: on conflict, mark conflicted and skip
+-// metadata.
+-//
+-// Patch: algorithm/worklist optimizations:
+-// - avoid duplicate enqueueing with in_queue_ set
+-// - detect whether Merge would actually change mapping before performing merge
+-//   and only serialize/write metadata when mapping truly changed
+-// - only enqueue when a merge actually changed the mapping
+-//
+-// These changes reduce unnecessary work and serialization overhead.
+-
+-#include "xla/service/outer_dimension_propagation.h"
+-
+-#include <deque>
+-#include <queue>
+-#include <string>
+-#include <vector>
+-
+-#include "absl/container/flat_hash_map.h"
+-#include "absl/container/flat_hash_set.h"
+-#include "absl/strings/numbers.h"
+-#include "absl/strings/str_cat.h"
+-#include "absl/strings/string_view.h"
+-#include "absl/types/optional.h"
+-#include "absl/status/status.h"
+-#include "absl/status/statusor.h"
+-#include "xla/hlo/ir/hlo_casting_utils.h"
+-#include "xla/hlo/ir/hlo_instruction.h"
+-#include "xla/hlo/ir/hlo_instructions.h"
+-#include "xla/hlo/ir/hlo_computation.h"
+-#include "xla/hlo/parser/hlo_parser.h"
+-#include "xla/layout_util.h"
+-#include "xla/shape_util.h"
+-
+-namespace xla {
+-namespace {
+-
+-// Path and mapping types
+-using Path = std::string;  // e.g., "0" or "1.2"
+-using PathMulMap = absl::flat_hash_map<Path, int64_t>;
+-
+-// Utility functions (previous logic, kept local)
+-static std::string MakePath(const Path& prefix, int64_t idx) {
+-  if (prefix.empty()) return absl::StrCat(idx);
+-  return absl::StrCat(prefix, ".", idx);
+-}
+-
+-static bool MatchAndStripPrefix(const Path& key, const Path& candidate,
+-                                std::string* remainder) {
+-  if (candidate == key) {
+-    *remainder = "";
+-    return true;
+-  }
+-  if (candidate.size() > key.size() + 1 &&
+-      candidate.substr(0, key.size()) == key && candidate[key.size()] == '.') {
+-    *remainder = candidate.substr(key.size() + 1);
+-    return true;
+-  }
+-  return false;
+-}
+-
+-static bool MergePathMulMap(PathMulMap& dest, const PathMulMap& src) {
+-  for (const auto& kv : src) {
+-    auto it = dest.find(kv.first);
+-    if (it == dest.end()) {
+-      dest.emplace(kv.first, kv.second);
+-    } else {
+-      if (it->second != kv.second) {
+-        LOG(ERROR) << "OuterDimensionPropagation conflict at path " << kv.first
+-                   << ": existing=" << it->second << " new=" << kv.second;
+-        return false;
+-      }
+-    }
+-  }
+-  return true;
+-}
+-
+-static bool InsertPath(PathMulMap& dest, const Path& key, int64_t mul) {
+-  auto it = dest.find(key);
+-  if (it == dest.end()) {
+-    dest.emplace(key, mul);
+-    return true;
+-  }
+-  if (it->second != mul) {
+-    LOG(ERROR) << "OuterDimensionPropagation conflict at path " << key
+-               << ": existing=" << it->second << " new=" << mul;
+-    return false;
+-  }
+-  return true;
+-}
+-
+-// Serialize mapping according to shape: nested arrays for tuples, scalar or
+-// "null" for non-tuple.
+-static std::pair<bool, std::string> SerializeMappingForShape(
+-    const Shape& shape, const PathMulMap& map, const Path& prefix = "") {
+-  if (shape.IsTuple()) {
+-    int64_t arity = shape.tuple_shapes_size();
+-    std::string out;
+-    absl::StrAppend(&out, "[");
+-    for (int64_t i = 0; i < arity; ++i) {
+-      if (i) absl::StrAppend(&out, ",");
+-      std::string child_prefix = MakePath(prefix, i);
+-      auto it_exact = map.find(child_prefix);
+-      bool has_exact = (it_exact != map.end());
+-      bool has_children = false;
+-      for (const auto& kv : map) {
+-        const Path& k = kv.first;
+-        if (k.size() > child_prefix.size() + 1 &&
+-            k.substr(0, child_prefix.size()) == child_prefix &&
+-            k[child_prefix.size()] == '.') {
+-          has_children = true;
+-          break;
+-        }
+-      }
+-      if (has_exact && has_children) {
+-        LOG(ERROR) << "Outer-dim propagation structural conflict: both leaf "
+-                      "and children for path "
+-                   << child_prefix;
+-        return {false, ""};
+-      }
+-      if (has_exact) {
+-        absl::StrAppend(&out, absl::StrCat(it_exact->second));
+-      } else if (has_children) {
+-        const Shape& child_shape = shape.tuple_shapes(i);
+-        auto sub = SerializeMappingForShape(child_shape, map, child_prefix);
+-        if (!sub.first) return {false, ""};
+-        absl::StrAppend(&out, sub.second);
+-      } else {
+-        absl::StrAppend(&out, "null");
+-      }
+-    }
+-    absl::StrAppend(&out, "]");
+-    return {true, out};
+-  } else {
+-    Path key = prefix.empty() ? std::string("0") : prefix;
+-    auto it = map.find(key);
+-    if (it != map.end()) {
+-      return {true, absl::StrCat(it->second)};
+-    }
+-    return {true, "null"};
+-  }
+-}
+-
+-// Simplified recursive parser for the serialized mapping format produced by
+-// SerializeMappingForShape. 
+-static bool ParseSerializedMappingForShapeRec(const Shape& shape,
+-                                             absl::string_view s, size_t& pos,
+-                                             const Path& prefix, PathMulMap& out) {
+-  auto skip_ws = [&](void) {
+-    while (pos < s.size() && isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+-  };
+-  skip_ws();
+-  if (!shape.IsTuple()) {
+-    // parse a number or 'null'
+-    if (pos >= s.size()) return true;  // empty -> null
+-    if (s.substr(pos, 4) == "null") {
+-      pos += 4;
+-      return true;
+-    }
+-    // parse optional sign and digits
+-    size_t start = pos;
+-    if (s[pos] == '+' || s[pos] == '-') ++pos;
+-    while (pos < s.size() && isdigit(static_cast<unsigned char>(s[pos]))) ++pos;
+-    if (start == pos) return false;  // no number
+-    int64_t v = 0;
+-    if (!absl::SimpleAtoi<int64_t>(std::string(s.substr(start, pos - start)), &v)) return false;
+-    Path key = prefix.empty() ? std::string("0") : prefix;
+-    out.emplace(key, v);
+-    skip_ws();
+-    return true;
+-  }
+-
+-  // shape is tuple: expect '['
+-  skip_ws();
+-  if (pos >= s.size() || s[pos] != '[') return false;
+-  ++pos;
+-  skip_ws();
+-  int64_t arity = shape.tuple_shapes_size();
+-  for (int64_t i = 0; i < arity; ++i) {
+-    const Shape& child_shape = shape.tuple_shapes(i);
+-    // parse child value (could be nested array, number, or null)
+-    if (child_shape.IsTuple()) {
+-      if (!ParseSerializedMappingForShapeRec(child_shape, s, pos, MakePath(prefix, i), out)) return false;
+-    } else {
+-      // Non-tuple child: parse number or 'null'
+-      skip_ws();
+-      if (pos < s.size() && s.substr(pos, 4) == "null") {
+-        pos += 4;
+-      } else {
+-        size_t start = pos;
+-        if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) ++pos;
+-        while (pos < s.size() && isdigit(static_cast<unsigned char>(s[pos]))) ++pos;
+-        if (start == pos) return false;
+-        int64_t v = 0;
+-        if (!absl::SimpleAtoi<int64_t>(std::string(s.substr(start, pos - start)), &v)) return false;
+-        out.emplace(MakePath(prefix, i), v);
+-      }
+-    }
+-    skip_ws();
+-    // after each child expect ',' or ']' (if last)
+-    if (i < arity - 1) {
+-      if (pos >= s.size() || s[pos] != ',') return false;
+-      ++pos;
+-      skip_ws();
+-    }
+-  }
+-  skip_ws();
+-  if (pos >= s.size() || s[pos] != ']') return false;
+-  ++pos;
+-  skip_ws();
+-  return true;
+-}
+-
+-static std::pair<bool, PathMulMap> ParseSerializedMappingForShape(
+-    const Shape& shape, absl::string_view s, const Path& prefix = "") {
+-  PathMulMap out;
+-  size_t pos = 0;
+-  if (!ParseSerializedMappingForShapeRec(shape, s, pos, prefix, out)) {
+-    return {false, out};
+-  }
+-  // allow trailing spaces but nothing else
+-  while (pos < s.size() && isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+-  if (pos != s.size()) return {false, out};
+-  return {true, out};
+-}
+-
+-static void UpdateOuterMulInMetadata(HloInstruction* instr,
+-                                     const std::string& serialized) {
+-  OpMetadata md = instr->metadata();
+-  std::string op_name = md.op_name();
+-  static const char kMarker[] = "|tf_outer_marker=";
+-  size_t pos = op_name.rfind(kMarker);
+-  if (pos != std::string::npos) op_name = op_name.substr(0, pos);
+-  absl::StrAppend(&op_name, kMarker, serialized);
+-  md.set_op_name(op_name);
+-  instr->set_metadata(md);
+-}
+-
+-static int64_t GetLeadingDimOrMinusOne(const Shape& shape) {
+-  if (shape.dimensions_size() == 0) return -1;
+-  int64_t d0 = shape.dimensions(0);
+-  if (d0 <= 0) return -1;
+-  return d0;
+-}
+-
+-static absl::optional<int64_t> ComputeMultiplierForUserScalar(HloInstruction* operand,
+-                                                 HloInstruction* user, int64_t operand_mul) {
+-  if (!operand || !user) return absl::nullopt;
+-
+-  const Shape& in_shape = operand->shape();
+-  const Shape& out_shape = user->shape();
+-  int64_t flag_unsupport = -2;
+-  int64_t flag_error = -1;
+-
+-  // 1. Basic Shape Checks
+-  // todo: process tuple shape
+-  if (in_shape.IsTuple() || out_shape.IsTuple()) {
+-    return flag_unsupport;
+-  }
+-  if (out_shape.dimensions_size() == 0 &&
+-      user->IsCustomCall("GetOuterBatchValue")) {
+-    return operand_mul;
+-  }
+-  if (in_shape.dimensions_size() == 0 || out_shape.dimensions_size() == 0) {
+-    return absl::nullopt;
+-  }
+-
+-  // 2. Pre-calculate Dimensions and Potential Multiplier
+-  int64_t in_lead = in_shape.dimensions(0);
+-  int64_t out_lead = out_shape.dimensions(0);
+-
+-  // Filter dynamic dimensions represented by negative values
+-  if (in_lead < 0 || out_lead < 0) {
+-    return flag_error;
+-  }
+-
+-  // Calculate generic arithmetic relationship
+-  // operand_mul_val is the potential multiplier IF the relationship holds.
+-  int64_t operand_mul_val = -1;
+-  // todo 1: 
+-  if ((in_lead > 0) && ((operand_mul * out_lead) % in_lead == 0)) {
+-    operand_mul_val = operand_mul * out_lead / in_lead;
+-  }
+-
+-  // Helper: check if 'operand' is actually an input to 'user' at specific index
+-  auto is_operand_at = [&](int index) {
+-    return index >= 0 && index < user->operand_count() &&
+-           user->operand(index) == operand;
+-  };
+-
+-  bool is_any_operand = false;
+-  for (int i = 0; i < user->operand_count(); ++i) {
+-    if (user->operand(i) == operand) {
+-      is_any_operand = true;
+-      break;
+-    }
+-  }
+-  if (!is_any_operand) return flag_error;
+-
+-  // 3. Comprehensive Opcode Switch
+-  switch (user->opcode()) {
+-    // -------------------------------------------------------------------------
+-    // Group 1: Opaque / Unknown / Complex Layouts
+-    // -------------------------------------------------------------------------
+-    case HloOpcode::kCustomCall:
+-    case HloOpcode::kCall:
+-    case HloOpcode::kConditional:
+-    case HloOpcode::kRaggedAllToAll:
+-    case HloOpcode::kRaggedDot:
+-      return flag_unsupport;
+-    case HloOpcode::kGather: {
+-      // Gather is complex; output depends on indices when index_vector_dim not zero
+-      if (is_operand_at(1)) {
+-        const auto& dnums = user->gather_dimension_numbers();
+-        if (dnums.index_vector_dim() != 0) {
+-          return operand_mul;
+-        }
+-        return flag_error;
+-      }
+-      return absl::nullopt;
+-    }
+-
+-    // -------------------------------------------------------------------------
+-    // Group 2: Dot (Matrix Multiplication)
+-    // -------------------------------------------------------------------------
+-    case HloOpcode::kDot: {
+-      // LHS (operand 0): Leading dim is preserved (Batch). operand_mul.
+-      if (is_operand_at(0)) return operand_mul;
+-      // RHS (operand 1): Leading dim is contracted or transposed.
+-      return absl::nullopt;
+-    }
+-
+-    // -------------------------------------------------------------------------
+-    // Group 3: Strict Identity / Pass-Through on Operand 0
+-    // -------------------------------------------------------------------------
+-    // For these ops, the output leading dimension is strictly tied to
+-    // operand 0. Other operands (kernels, updates, indices) do not dictate
+-    // the output batch size in a broadcast/mult sense.
+-    case HloOpcode::kConvolution:
+-    case HloOpcode::kBatchNormInference:
+-    case HloOpcode::kScatter:
+-    case HloOpcode::kDynamicUpdateSlice:
+-    case HloOpcode::kSetDimensionSize:
+-      if (is_operand_at(0)) return operand_mul;
+-      return absl::nullopt;
+-
+-    // -------------------------------------------------------------------------
+-    // Group 4: Concatenate
+-    // -------------------------------------------------------------------------
+-    case HloOpcode::kConcatenate: {
+-      int64_t concat_dim = user->concatenate_dimension();
+-      if (concat_dim == 0) {
+-        return operand_mul_val;
+-      } else {
+-        if (in_lead == out_lead) return operand_mul;
+-        return flag_error;
+-      }
+-    }
+-
+-    // -------------------------------------------------------------------------
+-    // Group 5: Collectives (Preserving or Multiplicative)
+-    // -------------------------------------------------------------------------
+-    case HloOpcode::kAllReduce:
+-    case HloOpcode::kAllReduceStart:
+-      if (is_operand_at(0)) return operand_mul;
+-      return absl::nullopt;
+-
+-    case HloOpcode::kAllGather:
+-    case HloOpcode::kAllGatherStart: {
+-      int64_t all_gather_dim = Cast<HloAllGatherInstruction>(user)->all_gather_dimension();
+-      if (all_gather_dim == 0) {
+-        return operand_mul_val;
+-      }
+-      if (in_lead == out_lead) return operand_mul;
+-      return flag_error;
+-    }
+-
+-    case HloOpcode::kCollectivePermute:
+-    case HloOpcode::kCollectivePermuteStart:
+-    case HloOpcode::kCollectiveBroadcast: // Broadcasts data to other replicas
+-      // Usually preserves shape on local device, or effectively 1:1 mapping
+-      if (in_lead == out_lead) return operand_mul;
+-      return flag_error;
+-
+-    case HloOpcode::kAllToAll:
+-    case HloOpcode::kReduceScatter:
+-      // These change shapes (split/concat). If it's a clean multiple, we return it.
+-      return operand_mul_val;
+-
+-    // -------------------------------------------------------------------------
+-    // Group 6: Reshape / Transpose / Slice (Scrambling)
+-    // -------------------------------------------------------------------------
+-    case HloOpcode::kTranspose: {
+-       if (!user->dimensions().empty() && user->dimensions(0) == 0) {
+-        return operand_mul_val;
+-      }
+-      return flag_error;
+-    }
+-    case HloOpcode::kReshape:
+-    case HloOpcode::kDynamicReshape:
+-    case HloOpcode::kBitcast:
+-      // Dimensions are scrambled.
+-      return operand_mul_val;
+-
+-    // -------------------------------------------------------------------------
+-    // Group 7: Elementwise / Unary / Binary / Shape Preserving
+-    // -------------------------------------------------------------------------
+-    // For all these, if inputs and outputs are arrays, the generic check
+-    // (out_lead % in_lead == 0) usually suffices.
+-    case HloOpcode::kAbs:
+-    case HloOpcode::kAdd:
+-    case HloOpcode::kAddDependency:
+-    case HloOpcode::kAnd:
+-    case HloOpcode::kAtan2:
+-    case HloOpcode::kBitcastConvert:
+-    case HloOpcode::kCbrt:
+-    case HloOpcode::kCeil:
+-    case HloOpcode::kClamp:
+-    case HloOpcode::kClz:
+-    case HloOpcode::kCompare:
+-    case HloOpcode::kComplex:
+-    case HloOpcode::kConvert:
+-    case HloOpcode::kCopy:
+-    case HloOpcode::kCos:
+-    case HloOpcode::kDivide:
+-    case HloOpcode::kDomain:
+-    case HloOpcode::kErf:
+-    case HloOpcode::kExp:
+-    case HloOpcode::kExpm1:
+-    case HloOpcode::kFft:
+-    case HloOpcode::kFloor:
+-    case HloOpcode::kFusion: // Black box, but often preserves if elementwise
+-    case HloOpcode::kImag:
+-    case HloOpcode::kIota:
+-    case HloOpcode::kIsFinite:
+-    case HloOpcode::kLog:
+-    case HloOpcode::kLog1p:
+-    case HloOpcode::kLogistic:
+-    case HloOpcode::kMap:
+-    case HloOpcode::kMaximum:
+-    case HloOpcode::kMinimum:
+-    case HloOpcode::kMultiply:
+-    case HloOpcode::kNegate:
+-    case HloOpcode::kNot:
+-    case HloOpcode::kOptimizationBarrier:
+-    case HloOpcode::kOr:
+-    case HloOpcode::kPopulationCount:
+-    case HloOpcode::kPower:
+-    case HloOpcode::kReal:
+-    case HloOpcode::kReducePrecision:
+-    case HloOpcode::kRemainder:
+-    case HloOpcode::kReverse:
+-    case HloOpcode::kRng:
+-    case HloOpcode::kRngBitGenerator:
+-    case HloOpcode::kRngGetAndUpdateState:
+-    case HloOpcode::kRoundNearestAfz:
+-    case HloOpcode::kRoundNearestEven:
+-    case HloOpcode::kRsqrt:
+-    case HloOpcode::kSelect:
+-    case HloOpcode::kShiftLeft:
+-    case HloOpcode::kShiftRightArithmetic:
+-    case HloOpcode::kShiftRightLogical:
+-    case HloOpcode::kSign:
+-    case HloOpcode::kSin:
+-    case HloOpcode::kSlice: // Changes size, operand_mul_val catches ratio
+-    case HloOpcode::kDynamicSlice:
+-    case HloOpcode::kSort:
+-    case HloOpcode::kSqrt:
+-    case HloOpcode::kStochasticConvert:
+-    case HloOpcode::kSubtract:
+-    case HloOpcode::kTan:
+-    case HloOpcode::kTanh:
+-    case HloOpcode::kTriangularSolve:
+-    case HloOpcode::kCholesky:
+-    case HloOpcode::kWhile: // Loop body usually preserves shape
+-    case HloOpcode::kXor:
+-      return operand_mul_val;
+-
+-    case HloOpcode::kReduce: {
+-      if (!is_operand_at(0)) return absl::nullopt;
+-      for (int64_t d : user->dimensions()) {
+-        if (d == 0) {
+-          // Reduce batch dimension to zero
+-          return 0;
+-        }
+-      }
+-      return operand_mul_val;
+-    }
+-
+-    // TODO:fix kSelectAndScatter
+-    case HloOpcode::kSelectAndScatter:
+-    case HloOpcode::kReduceWindow: {
+-      if (!is_operand_at(0)) return absl::nullopt;
+-      const Window& w = user->window();
+-      if (w.dimensions_size() == 0) return operand_mul_val;
+-      const WindowDimension& dim0 = w.dimensions(0);
+-      bool inert_on_dim0 =
+-          dim0.size() == 1 && dim0.stride() == 1 && dim0.padding_low() == 0 &&
+-          dim0.padding_high() == 0 && dim0.base_dilation() == 1 &&
+-          dim0.window_dilation() == 1;
+-      if (inert_on_dim0) {
+-        return operand_mul_val;
+-      }
+-      return absl::nullopt;
+-    }
+-
+-    case HloOpcode::kBroadcast: {
+-      if (!user->dimensions().empty() && user->dimensions(0) == 0) {
+-        return operand_mul_val;
+-      }
+-      if (in_lead == out_lead) {
+-        return operand_mul;
+-      }
+-      return absl::nullopt;
+-    }
+-    case HloOpcode::kPad: {
+-      if (!is_operand_at(0))
+-        return absl::nullopt;
+-      const auto& pad_config = user->padding_config();
+-      if (pad_config.dimensions_size() > 0) {
+-        const auto& dim0_config = pad_config.dimensions(0);
+-        if (dim0_config.edge_padding_low() == 0 &&
+-            dim0_config.edge_padding_high() == 0 &&
+-            dim0_config.interior_padding() == 0) {
+-          return operand_mul;
+-        }
+-      }
+-      return flag_error;
+-    }
+-    case HloOpcode::kTuple:
+-    case HloOpcode::kGetTupleElement:
+-      return flag_unsupport;
+-    // -------------------------------------------------------------------------
+-    // Group 8: Token/Side-Effect (Mostly unreachable due to early checks)
+-    // -------------------------------------------------------------------------
+-    case HloOpcode::kParameter:
+-    case HloOpcode::kConstant:
+-    case HloOpcode::kReplicaId:
+-    case HloOpcode::kPartitionId:
+-    case HloOpcode::kInfeed:
+-    case HloOpcode::kOutfeed:
+-    case HloOpcode::kAsyncStart:
+-    case HloOpcode::kAsyncUpdate:
+-    case HloOpcode::kAsyncDone:
+-    case HloOpcode::kCopyStart:
+-    case HloOpcode::kCopyDone:
+-    case HloOpcode::kRecv:
+-    case HloOpcode::kRecvDone:
+-    case HloOpcode::kSend:
+-    case HloOpcode::kSendDone:
+-    case HloOpcode::kTopK: // Returns tuple
+-    case HloOpcode::kAfterAll:
+-    case HloOpcode::kGetDimensionSize: // Scalar output
+-    case HloOpcode::kBatchNormTraining: // Tuple output
+-    case HloOpcode::kBatchNormGrad: // Tuple output
+-    case HloOpcode::kAllReduceDone: // Async done wrapper
+-    case HloOpcode::kAllGatherDone:
+-    case HloOpcode::kCollectivePermuteDone:
+-      // Fallback for these is operand_mul_val, but effectively blocked by
+-      // is_tuple checks or rank checks earlier.
+-      return operand_mul_val;
+-  }
+-
+-  return absl::nullopt;
+-}
+-
+-// -----------------------------------------------------------------------------
+-
+-// OutDimPropagator: encapsulates state & logic for the pass.
+-class OutDimPropagator {
+- public:
+-  explicit OutDimPropagator(HloModule* m) : module_(m), changed_(false) {
+-    BuildCallsiteIndex();
+-  }
+-
+-  absl::StatusOr<bool> Run() {
+-    SeedParameters();
+-    while (!work_queue_.empty()) {
+-      HloInstruction* cur = work_queue_.front();
+-      work_queue_.pop_front();
+-      // Mark not in queue anymore
+-      in_queue_.erase(cur);
+-      if (conflicted_.contains(cur)) continue;
+-      ProcessInstructionUsers(cur);
+-    }
+-    UpdateMultiplierToShape();
+-    return changed_;
+-  }
+-
+- private:
+-  void ApplyPathMulMapToShape(Shape* shape, const PathMulMap& map,
+-                                     const Path& prefix = "") {
+-    if (!shape) return;
+-    if (shape->IsTuple()) {
+-      // For tuple shapes, iterate children and recursively apply any mapping
+-      // relevant to each child. If there is an exact mapping for the child
+-      // prefix use it (leaf), otherwise look for nested keys.
+-      int64_t arity = shape->tuple_shapes_size();
+-      for (int64_t i = 0; i < arity; ++i) {
+-        std::string child_prefix = MakePath(prefix, i);
+-        // First check exact leaf mapping for child_prefix.
+-        auto it_exact = map.find(child_prefix);
+-        if (it_exact != map.end()) {
+-          // Set the multiplier for the child shape (leaf mapping).
+-          Shape* child = shape->mutable_tuple_shapes(i);
+-          child->set_outer_multiplier(it_exact->second);
+-        } else {
+-          // See if there are any keys that are children of this prefix.
+-          bool has_children = false;
+-          for (const auto& kv : map) {
+-            const Path& k = kv.first;
+-            if (k.size() > child_prefix.size() + 1 &&
+-                k.substr(0, child_prefix.size()) == child_prefix &&
+-                k[child_prefix.size()] == '.') {
+-              has_children = true;
+-              break;
+-            }
+-          }
+-          if (has_children) {
+-            // Recurse into child shape with the same map and the new prefix.
+-            Shape* child = shape->mutable_tuple_shapes(i);
+-            ApplyPathMulMapToShape(child, map, child_prefix);
+-          } else {
+-            // No mapping for this child: leave multiplier as-is (-1).
+-          }
+-        }
+-      }
+-    } else {
+-      // Non-tuple shape: its key is either prefix (if prefix non-empty) or "0".
+-      Path key = prefix.empty() ? std::string("0") : prefix;
+-      auto it = map.find(key);
+-      if (it != map.end()) {
+-        shape->set_outer_multiplier(it->second);
+-      } else {
+-        // No mapping for this scalar/array shape: leave multiplier unchanged.
+-      }
+-    }
+-  }
+-
+-  void UpdateMultiplierToShape() {
+-    for (auto it : element_mul_map_) {
+-      Shape* shape = it.first->mutable_shape();
+-      if (!shape)
+-        LOG(ERROR) << "OuterDimensionPropagation ERROR: No shape for " << it.first->ToString();
+-      ApplyPathMulMapToShape(shape, it.second, "");
+-    }
+-  }
+-  // Build callee -> callsites map once to avoid scanning module repeatedly.
+-  void BuildCallsiteIndex() {
+-    for (HloComputation* comp : module_->computations()) {
+-      for (HloInstruction* instr : comp->instructions()) {
+-        if (instr->opcode() == HloOpcode::kCall) {
+-          HloComputation* callee = instr->to_apply();
+-          if (callee) callsite_index_[callee].push_back(instr);
+-        } else if (instr->opcode() == HloOpcode::kFusion) {
+-          HloComputation* fused = instr->fused_instructions_computation();
+-          if (fused) callsite_index_[fused].push_back(instr);
+-        }
+-      }
+-    }
+-  }
+-
+-  // Seed parameters by parsing tf_outer_marker metadata if present.
+-  void SeedParameters() {
+-    static const char kMarker[] = "|tf_outer_marker=";
+-    HloComputation* entry = module_->entry_computation();
+-    if (entry == nullptr) return;
+-    for (HloInstruction* instr : entry->instructions()) {
+-      if (instr->opcode() == HloOpcode::kParameter) {
+-        std::string opname = instr->metadata().op_name();
+-        // If op_name contains the tf_outer_marker marker, try to parse a
+-        // serialized mapping.
+-        size_t pos = opname.rfind(kMarker);
+-        if (pos != std::string::npos) {
+-          // Extract content after marker to end of string.
+-          std::string serialized = opname.substr(pos + strlen(kMarker));
+-          // Try parse according to the parameter's shape.
+-          auto parsed =
+-              ParseSerializedMappingForShape(instr->shape(), serialized, "");
+-          if (!parsed.first) {
+-            // Failed to parse: log and fallback to a safe default mapping
+-            // ("0"->1).
+-            LOG(ERROR)
+-                << "Failed to parse tf_outer_marker serialized mapping for "
+-                << instr->ToString() << ", falling back to {\"0\":1}";
+-            element_mul_map_[instr].emplace("0", 1);
+-            UpdateOuterMulInMetadata(instr, "1");
+-            changed_ = true;
+-            Enqueue(instr);
+-            continue;
+-          }
+-          // Merge parsed mapping into global map
+-          for (const auto& kv : parsed.second) {
+-            element_mul_map_[instr].emplace(kv.first, kv.second);
+-          }
+-          Enqueue(instr);
+-        } else {
+-          // Fallback: legacy marker without explicit serialized mapping.
+-          std::string optype = instr->metadata().op_type();
+-          if (absl::StrContains(optype, "XLA_Arg_dyn")) {
+-            element_mul_map_[instr].emplace("0", 1);
+-            UpdateOuterMulInMetadata(instr, "1");
+-            changed_ = true;
+-            Enqueue(instr);
+-          }
+-        }
+-      }
+-    }
+-  }
+-
+-  void Enqueue(HloInstruction* instr) {
+-    if (!in_queue_.contains(instr) && !conflicted_.contains(instr)) {
+-      work_queue_.push_back(instr);
+-      in_queue_.insert(instr);
+-    }
+-  }
+-
+-  enum MergeResult { kNoChange, kMerged, kConflict };
+-
+-  // Merge add_map into element_mul_map_[instr]; on success enqueue instr.
+-  // Optimization: test whether merge would change mapping before doing
+-  // insertions and before serializing. Only serialize/write when mapping
+-  // actually changes.
+-  MergeResult MergeAndEnqueue(HloInstruction* instr,
+-                              const PathMulMap& add_map) {
+-    if (conflicted_.contains(instr)) return kNoChange;
+-    PathMulMap& cur = element_mul_map_[instr];  // creates if absent
+-
+-    // Fast-path: if add_map empty -> no change
+-    if (add_map.empty()) return kNoChange;
+-
+-    // First pass: detect conflicts and whether any new entries / changed values
+-    // exist.
+-    bool would_change = false;
+-    for (const auto& kv : add_map) {
+-      auto it = cur.find(kv.first);
+-      if (it == cur.end()) {
+-        would_change = true;
+-      } else if (it->second != kv.second) {
+-        // conflict
+-        conflicted_.insert(instr);
+-        element_mul_map_.erase(instr);
+-        LOG(ERROR) << "OuterDimensionPropagation: conflict merging for "
+-                   << instr->ToString();
+-        return kConflict;
+-      }
+-    }
+-    if (!would_change) {
+-      // Nothing to do.
+-      return kNoChange;
+-    }
+-
+-    // Perform actual merge (we already checked conflicts).
+-    for (const auto& kv : add_map) {
+-      auto it = cur.find(kv.first);
+-      if (it == cur.end()) {
+-        cur.emplace(kv.first, kv.second);
+-      }  // else already equal
+-    }
+-
+-    // Serialize and write metadata only after mapping changed.
+-    auto ser = SerializeMappingForShape(instr->shape(), cur, "");
+-    if (!ser.first) {
+-      conflicted_.insert(instr);
+-      element_mul_map_.erase(instr);
+-      LOG(ERROR) << "OuterDimensionPropagation: serialization conflict for "
+-                 << instr->ToString();
+-      return kConflict;
+-    }
+-
+-    if (instr->shape().IsTuple() || ser.second != "null") {
+-      // Avoid writing metadata if the serialized suffix is identical to what is
+-      // already present.
+-      std::string existing_suffix;
+-      OpMetadata md = instr->metadata();
+-      std::string op_name = md.op_name();
+-      static const char kMarker[] = "|tf_outer_marker=";
+-      size_t pos = op_name.rfind(kMarker);
+-      if (pos != std::string::npos)
+-        existing_suffix = op_name.substr(pos + strlen(kMarker));
+-      if (ser.second != existing_suffix) {
+-        UpdateOuterMulInMetadata(instr, ser.second);
+-        changed_ = true;
+-      }
+-    }
+-
+-    // Propagate callee root -> callsites if instr is a computation root.
+-    if (instr->IsRoot()) {
+-      HloComputation* comp = instr->parent();
+-      auto cs_it = callsite_index_.find(comp);
+-      if (cs_it != callsite_index_.end()) {
+-        for (HloInstruction* potential_call : cs_it->second) {
+-          // map callee root's mapping into call instruction
+-          PathMulMap call_map = cur;  // copy
+-          // merge into call (may enqueue)
+-          MergeAndEnqueue(potential_call, call_map);
+-        }
+-      }
+-    }
+-
+-    Enqueue(instr);
+-    return kMerged;
+-  }
+-
+-  // Process users of cur instruction
+-  void ProcessInstructionUsers(HloInstruction* cur) {
+-    auto it_find = element_mul_map_.find(cur);
+-    PathMulMap cur_map;
+-    if (it_find != element_mul_map_.end()) cur_map = it_find->second;
+-
+-    // iterate over users
+-    for (HloInstruction* user : cur->users()) {
+-      if (conflicted_.contains(user)) continue;
+-
+-      switch (user->opcode()) {
+-        case HloOpcode::kCall: {
+-          HloComputation* callee = user->to_apply();
+-          PropagateToCallLike(user, callee, cur, cur_map);
+-          break;
+-        }
+-        case HloOpcode::kFusion: {
+-          HloComputation* fused = user->fused_instructions_computation();
+-          PropagateToCallLike(user, fused, cur, cur_map);
+-          break;
+-        }
+-        case HloOpcode::kWhile:
+-          PropagateToWhile(user, cur, cur_map);
+-          break;
+-        case HloOpcode::kTuple:
+-          HandleTupleOperand(user, cur, cur_map);
+-          break;
+-        case HloOpcode::kGetTupleElement:
+-          HandleGetTupleElement(user);
+-          break;
+-        default:
+-          HandleDefaultPropagation(user, cur, cur_map);
+-          break;
+-      }
+-    }
+-  }
+-
+-  // Propagate operand cur -> callee param and if callee root already has
+-  // mapping, map it to call.
+-  void PropagateToCallLike(HloInstruction* call_instr, HloComputation* callee,
+-                           HloInstruction* cur, const PathMulMap& cur_map) {
+-    if (!callee) return;
+-    // find operand positions equal to cur
+-    for (int j = 0; j < call_instr->operand_count(); ++j) {
+-      if (call_instr->operand(j) != cur) continue;
+-      if (j < callee->num_parameters()) {
+-        HloInstruction* callee_param = callee->parameter_instruction(j);
+-        PathMulMap param_map = cur_map;  // copy
+-        MergeAndEnqueue(callee_param, param_map);
+-      }
+-    }
+-    // If callee root already has mapping, apply it to call instruction (merged
+-    // via MergeAndEnqueue)
+-    auto it_root = element_mul_map_.find(callee->root_instruction());
+-    if (it_root != element_mul_map_.end()) {
+-      PathMulMap call_map = it_root->second;
+-      MergeAndEnqueue(call_instr, call_map);
+-    }
+-  }
+-  // Handle while: fixed-point propagation within body.
+-  void PropagateToWhile(HloInstruction* while_instr, HloInstruction* cur,
+-                        const PathMulMap& cur_map) {
+-    HloComputation* body = while_instr->while_body();
+-    if (!body) return;
+-    // We only seed/use the while if init operand (operand 0) has mapping.
+-    const HloInstruction* init_state = while_instr->operand(0);
+-    auto it_init = element_mul_map_.find(init_state);
+-    if (it_init == element_mul_map_.end()) return;
+-
+-    // Conservative: skip if body contains Calls (too complex for now)
+-    for (HloInstruction* i : body->instructions()) {
+-      if (i->opcode() == HloOpcode::kCall) {
+-        LOG(ERROR) << "Skipping while propagation because body contains Call: "
+-                  << while_instr->ToString();
+-        return;
+-      }
+-    }
+-
+-    PathMulMap current = it_init->second;
+-    // todo: no need set kMaxIters
+-    const int kMaxIters = 2;
+-    for (int iter = 0; iter < kMaxIters; ++iter) {
+-      absl::flat_hash_map<const HloInstruction*, PathMulMap> seeds;
+-      seeds.emplace(body->parameter_instruction(0), current);
+-      absl::StatusOr<PathMulMap> maybe_body_map =
+-          PropagateWithinComputation(body, seeds);
+-      if (!maybe_body_map.ok()) {
+-        // Mark the while instruction conflicted and stop further processing of it.
+-        std::string reason = absl::StrCat(
+-            "PropagateWithinComputation failed: ", maybe_body_map.status().ToString());
+-        MarkConflicted(while_instr, reason);
+-        return;
+-      }
+-      PathMulMap body_root_map = std::move(maybe_body_map.value());
+-
+-      // Compare body_root_map vs current_param_map
+-      if (body_root_map == current) {
+-        // Fixed point reached: map body_root_map back to while_instr
+-        MergeAndEnqueue(while_instr, body_root_map);
+-        return;
+-      }
+-      // If different, adopt body_root_map as next param map (conservative).
+-      current = std::move(body_root_map);
+-    }
+-    MarkConflicted(while_instr, "while fixed-point did not converge");
+-  }
+-
+-  // Tuple operand -> element i mapping
+-  void HandleTupleOperand(HloInstruction* tuple_instr, HloInstruction* cur,
+-                          const PathMulMap& cur_map) {
+-    PathMulMap prefixed;
+-    for (int i = 0; i < tuple_instr->operand_count(); ++i) {
+-      if (tuple_instr->operand(i) != cur) continue;
+-      // For each occurrence, prefix all keys with the element index.
+-      for (const auto& kv : cur_map) {
+-        if (kv.first.empty() || kv.first == "0") {
+-          prefixed.emplace(absl::StrCat(i), kv.second);
+-        } else {
+-          prefixed.emplace(absl::StrCat(i, ".", kv.first), kv.second);
+-        }
+-      }
+-    }
+-    if (!prefixed.empty()) {
+-      MergeAndEnqueue(tuple_instr, prefixed);
+-    }
+-  }
+-
+-  // GTE: extract child's map for the element index and merge as user's "0"
+-  void HandleGetTupleElement(HloInstruction* gte) {
+-    int64_t tuple_index = gte->tuple_index();
+-    HloInstruction* tuple_operand = gte->mutable_operand(0);
+-    auto it = element_mul_map_.find(tuple_operand);
+-    if (it == element_mul_map_.end()) return;
+-    const PathMulMap& tuple_map = it->second;
+-    PathMulMap user_map;
+-    Path key_prefix = absl::StrCat(tuple_index);
+-    for (const auto& kv : tuple_map) {
+-      std::string remainder;
+-      if (MatchAndStripPrefix(key_prefix, kv.first, &remainder)) {
+-        if (remainder.empty()) {
+-          if (!InsertPath(user_map, "0", kv.second)) {
+-            MarkConflicted(gte, "GTE conflict leaf");
+-            return;
+-          }
+-        } else {
+-          if (!InsertPath(user_map, remainder, kv.second)) {
+-            MarkConflicted(gte, "GTE conflict nested");
+-            return;
+-          }
+-        }
+-      }
+-    }
+-    if (!user_map.empty()) MergeAndEnqueue(gte, user_map);
+-  }
+-
+-  // Default propagation for non-tuple user ops using scalar-path "0"
+-  void HandleDefaultPropagation(HloInstruction* user, HloInstruction* cur,
+-                                const PathMulMap& cur_map) {
+-    if (cur->shape().IsTuple()) {
+-      LOG(ERROR) << "Can't handle tuple input in HandleDefaultPropagation:" << user->ToString();
+-      return;
+-    }
+-    auto it0 = cur_map.find("0");
+-    if (it0 == cur_map.end()) return;
+-    int64_t operand_mul = it0->second;
+-    absl::optional<int64_t> opt_mul =
+-        ComputeMultiplierForUserScalar(cur, user, operand_mul);
+-    if (opt_mul.has_value()) {
+-      if (opt_mul.value() < 0) {
+-        LOG(ERROR)
+-            << "HandleDefaultPropagation error, opt_mul can't be negative"
+-            << "for instruction: " << user->ToString();
+-        return;
+-      }
+-      PathMulMap add;
+-      add.emplace("0", opt_mul.value());
+-      MergeAndEnqueue(user, add);
+-    }
+-  }
+-
+-  // Local propagation inside a computation (no metadata writes). Returns root
+-  // map.
+-  absl::StatusOr<PathMulMap> PropagateWithinComputation(
+-      HloComputation* comp,
+-      const absl::flat_hash_map<const HloInstruction*, PathMulMap>& seeds) {
+-    // local state
+-    absl::flat_hash_map<const HloInstruction*, PathMulMap> local_map = seeds;
+-    absl::flat_hash_set<const HloInstruction*> local_conflicted;
+-    std::deque<const HloInstruction*> local_q;
+-    // seed queue
+-    for (const auto& kv : seeds) {
+-      if (kv.first->parent() == comp) local_q.push_back(kv.first);
+-    }
+-
+-    auto LocalMerge = [&](const HloInstruction* instr,
+-                          const PathMulMap& add) -> bool {
+-      if (local_conflicted.contains(instr)) return true;
+-      PathMulMap& cur = local_map[instr];
+-      if (!MergePathMulMap(cur, add)) {
+-        local_conflicted.insert(instr);
+-        return false;
+-      }
+-      local_q.push_back(instr);
+-      return true;
+-    };
+-
+-    while (!local_q.empty()) {
+-      const HloInstruction* cur = local_q.front();
+-      auto it_find = local_map.find(cur);
+-      PathMulMap cur_map;
+-      if (it_find != local_map.end())
+-        cur_map = it_find->second;
+-      local_q.pop_front();
+-      if (local_conflicted.contains(cur)) continue;
+-      for (const HloInstruction* user : cur->users()) {
+-        if (user->parent() != comp) continue;
+-        if (local_conflicted.contains(user)) continue;
+-        if (user->opcode() == HloOpcode::kCall) {
+-          return xla::Internal(
+-              "PropagateWithinComputation: encountered Call inside body; "
+-              "aborting");
+-        }
+-        if (user->opcode() == HloOpcode::kTuple) {
+-          PathMulMap prefixed;
+-          for (int i = 0; i < user->operand_count(); ++i) {
+-            if (user->operand(i) != cur) continue;
+-            // For each occurrence, prefix all keys with the element index.
+-            for (const auto& kv : cur_map) {
+-              if (kv.first.empty() || kv.first == "0") {
+-                prefixed.emplace(absl::StrCat(i), kv.second);
+-              } else {
+-                prefixed.emplace(absl::StrCat(i, ".", kv.first), kv.second);
+-              }
+-            }
+-          }
+-          if (!LocalMerge(user, prefixed))
+-            return xla::Internal("local tuple merge conflict");
+-          continue;
+-        }
+-        if (user->opcode() == HloOpcode::kGetTupleElement) {
+-          int64_t tuple_index = user->tuple_index();
+-          const HloInstruction* tuple_operand = user->operand(0);
+-          PathMulMap user_map;
+-          Path key_prefix = absl::StrCat(tuple_index);
+-          for (const auto& kv : cur_map) {
+-            std::string remainder;
+-            if (MatchAndStripPrefix(key_prefix, kv.first, &remainder)) {
+-              if (remainder.empty()) {
+-                if (!InsertPath(user_map, "0", kv.second)) {
+-                  return xla::Internal("local GTE conflict leaf");
+-                }
+-              } else {
+-                if (!InsertPath(user_map, remainder, kv.second)) {
+-                  return xla::Internal("local GTE conflict nested");
+-                }
+-              }
+-            }
+-          }
+-          if (!user_map.empty()) {
+-            if (!LocalMerge(user, user_map))
+-              return xla::Internal("local GTE merge conflict");
+-          }
+-          continue;
+-        }
+-
+-        // default scalar propagation
+-        auto it0 = local_map[cur].find("0");
+-        if (it0 != local_map[cur].end()) {
+-          int64_t operand_mul = it0->second;
+-          absl::optional<int64_t> opt_mul = ComputeMultiplierForUserScalar(
+-              const_cast<HloInstruction*>(cur),
+-              const_cast<HloInstruction*>(user), operand_mul);
+-          if (opt_mul.has_value()) {
+-            PathMulMap add;
+-            add.emplace("0", opt_mul.value());
+-            if (!LocalMerge(user, add))
+-              return xla::Internal("local scalar merge conflict");
+-          }
+-        }
+-      }  // for users
+-    }    // while local_q
+-
+-    // Merge local_map results back into global element_mul_map_ so that
+-    // instructions inside 'comp' get metadata written and global state reflects
+-    // the propagation done within the body computation.
+-    for (const auto& kv : local_map) {
+-      const HloInstruction* instr = kv.first;
+-      // Only merge back entries for instructions that belong to this computation.
+-      if (instr->parent() != comp) continue;
+-      // Convert const HloInstruction* to mutable for MergeAndEnqueue.
+-      HloInstruction* mutable_instr = const_cast<HloInstruction*>(instr);
+-      MergeResult mr = MergeAndEnqueue(mutable_instr, kv.second);
+-      if (mr == kConflict) {
+-        return xla::Internal("PropagateWithinComputation: conflict when merging local results to global state");
+-      }
+-    }
+-
+-    HloInstruction* root = comp->root_instruction();
+-    PathMulMap res;
+-    auto it_root = local_map.find(root);
+-    if (it_root != local_map.end()) res = it_root->second;
+-    return res;
+-  }
+-
+-  void MarkConflicted(HloInstruction* instr, absl::string_view reason) {
+-    conflicted_.insert(instr);
+-    element_mul_map_.erase(instr);
+-    LOG(ERROR) << "OuterDimensionPropagation: marking conflicted instr "
+-               << instr->ToString() << " reason: " << reason;
+-  }
+-
+-  // Members
+-  HloModule* module_;
+-  absl::flat_hash_map<HloInstruction*, PathMulMap> element_mul_map_;
+-  absl::flat_hash_set<HloInstruction*> conflicted_;
+-  std::deque<HloInstruction*> work_queue_;
+-  absl::flat_hash_set<const HloInstruction*>
+-      in_queue_;  // avoid duplicates in work_queue_
+-  absl::flat_hash_map<const HloComputation*, std::vector<HloInstruction*>>
+-      callsite_index_;
+-  bool changed_;
+-};
+-
+-}  // namespace
+-
+-
+-// -----------------------------------------------------------------------------
+-// Public pass entrypoint: wraps OutDimPropagator
+-// -----------------------------------------------------------------------------
+-absl::StatusOr<bool> OuterDimensionPropagationPass::Run(
+-    HloModule* module,
+-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+-  OutDimPropagator p(module);
+-  return p.Run();
+-}
+-
+-}  // namespace xla
+diff --git a/third_party/xla/xla/service/outer_dimension_propagation.h b/third_party/xla/xla/service/outer_dimension_propagation.h
+deleted file mode 100644
+index 14474d23e33..00000000000
+--- a/third_party/xla/xla/service/outer_dimension_propagation.h
++++ /dev/null
+@@ -1,29 +0,0 @@
+-#ifndef TENSORFLOW_COMPILER_XLA_SERVICE_OUTER_DIMENSION_PROPAGATION_H_
+-#define TENSORFLOW_COMPILER_XLA_SERVICE_OUTER_DIMENSION_PROPAGATION_H_
+-
+-#include "absl/container/flat_hash_set.h"
+-#include "absl/strings/string_view.h"
+-#include "absl/status/statusor.h"
+-#include "xla/hlo/ir/hlo_module.h"
+-#include "xla/hlo/pass/hlo_pass_interface.h"
+-
+-namespace xla {
+-
+-// HLO pass that propagates "outer-dimension multiplier" information from
+-// parameters marked by tf_outer_marker to subsequent instructions and writes
+-// the relation into instruction metadata.
+-class OuterDimensionPropagationPass : public HloModulePass {
+- public:
+-  absl::string_view name() const override {
+-    return "outer-dimension-propagation";
+-  }
+-
+-  using HloPassInterface::Run;
+-  absl::StatusOr<bool> Run(
+-      HloModule* module,
+-      const absl::flat_hash_set<absl::string_view>& execution_threads) override;
+-};
+-
+-}  // namespace xla
+-
+-#endif  // TENSORFLOW_COMPILER_XLA_SERVICE_OUTER_DIMENSION_PROPAGATION_H_
+\ No newline at end of file
+diff --git a/third_party/xla/xla/service/reduce_scatter_combiner.cc b/third_party/xla/xla/service/reduce_scatter_combiner.cc
+index efdc45e5e86..22b2a7f63d7 100644
+--- a/third_party/xla/xla/service/reduce_scatter_combiner.cc
++++ b/third_party/xla/xla/service/reduce_scatter_combiner.cc
+@@ -131,9 +131,9 @@ absl::Status CombineReduceScatters(
+       std::swap((*perm)[most_frequent_dim], (*perm)[rs->scatter_dimension()]);
+ 
+       // Bitcast operand and update output shape.
+-      auto sh = ShapeUtil::PermuteDimensions(*perm, operand_shape), operand;
+-      operands.back() =
+-          computation.AddInstruction(HloInstruction::CreateBitcast(sh));
++      auto sh = ShapeUtil::PermuteDimensions(*perm, operand_shape);
++      operands.back() = computation.AddInstruction(
++          HloInstruction::CreateBitcast(sh, operand));
+       output_shapes.back() = ShapeUtil::PermuteDimensions(*perm, hlo->shape());
+     }
+   }
+diff --git a/third_party/xla/xla/xla.proto b/third_party/xla/xla/xla.proto
+index 468f7368f4e..5fc1414cd20 100644
+--- a/third_party/xla/xla/xla.proto
++++ b/third_party/xla/xla/xla.proto
+@@ -1271,7 +1271,7 @@ message DebugOptions {
+   // Note: when adding a new flag, please add it to one of the hardware-specific
+   // or hardware-agnostic sections at the top of this proto message.
+ 
+-  // Next id: 390
++  // Next id: 400
+ 
+   // Extra options to pass to the compilation backend (e.g. LLVM); specific
+   // interpretation of these values is left to the backend.
