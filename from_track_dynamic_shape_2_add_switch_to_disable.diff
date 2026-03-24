@@ -1,0 +1,105 @@
+diff --git a/tensorflow/compiler/tf2xla/kernels/const_op.cc b/tensorflow/compiler/tf2xla/kernels/const_op.cc
+index 53f6281be5f..269f4c396e1 100644
+--- a/tensorflow/compiler/tf2xla/kernels/const_op.cc
++++ b/tensorflow/compiler/tf2xla/kernels/const_op.cc
+@@ -149,9 +149,9 @@ class ConstOp : public XlaOpKernel {
+           xla::XlaOp zero = xla::ConstantR0<int32>(b, 0);
+           xla::XlaOp dummy_op = xla::Broadcast(zero, shape.dim_sizes(),
+                                                shape.get_expressions());
+-          xla::XlaOp outerbatch = xla::GetOuterBatchValue(dummy_op);
++          xla::XlaOp expr_value = xla::GetExpressionValue(dummy_op);
+           // TODO: Handle expression arithmetics * + - /
+-          dimension_constants.push_back(xla::Reshape(outerbatch, {1}));
++          dimension_constants.push_back(xla::Reshape(expr_value, {1}));
+         } else {
+           int32_t dim_val = static_cast<int32_t>(shape.dim_size(i));
+           xla::XlaOp scalar_const = xla::ConstantR0<int32_t>(b, dim_val);
+diff --git a/third_party/xla/xla/service/BUILD b/third_party/xla/xla/service/BUILD
+index 08cfddd9fca..bc3afa6f73b 100644
+--- a/third_party/xla/xla/service/BUILD
++++ b/third_party/xla/xla/service/BUILD
+@@ -121,7 +121,6 @@ cc_library(
+     ],
+ )
+ 
+-cc_library(
+ cc_library(
+     name = "dynamic_constant_rewriter",
+     srcs = ["dynamic_constant_rewriter.cc"],
+diff --git a/third_party/xla/xla/service/cpu/BUILD b/third_party/xla/xla/service/cpu/BUILD
+index 9345d0d099b..e5132538349 100644
+--- a/third_party/xla/xla/service/cpu/BUILD
++++ b/third_party/xla/xla/service/cpu/BUILD
+@@ -295,12 +295,7 @@ cc_library(
+         "//xla/mlir_hlo:all_passes",
+         "//xla/mlir_hlo:transforms_passes",
+         "//xla/service:all_reduce_promotion",
+-<<<<<<< HEAD
+-=======
+         "//xla/service:dynamic_constant_rewriter",
+-        "//xla/service:outer_dimension_propagation",
+-        "//xla/service:get_expression_value_simplifier",
+->>>>>>> f6c963e2683 (Add HLO pass to rewrite marked dynamic constants)
+         "//xla/service:all_to_all_decomposer",
+         "//xla/service:batched_gather_scatter_normalizer",
+         "//xla/service:batchnorm_expander",
+diff --git a/third_party/xla/xla/service/cpu/cpu_compiler.cc b/third_party/xla/xla/service/cpu/cpu_compiler.cc
+index 8183af06b26..042e7e5b33a 100644
+--- a/third_party/xla/xla/service/cpu/cpu_compiler.cc
++++ b/third_party/xla/xla/service/cpu/cpu_compiler.cc
+@@ -40,6 +40,7 @@ limitations under the License.
+ #include "absl/memory/memory.h"
+ #include "absl/status/status.h"
+ #include "absl/status/statusor.h"
++#include "absl/strings/numbers.h"
+ #include "absl/strings/str_cat.h"
+ #include "absl/strings/str_format.h"
+ #include "absl/strings/str_join.h"
+@@ -152,12 +153,7 @@ limitations under the License.
+ #include "xla/map_util.h"
+ #include "xla/mlir_hlo/transforms/passes.h"
+ #include "xla/service/all_reduce_promotion.h"
+-<<<<<<< HEAD
+-=======
+ #include "xla/service/dynamic_constant_rewriter.h"
+-#include "xla/service/get_expression_value_simplifier.h"
+-#include "xla/service/outer_dimension_propagation.h"
+->>>>>>> f6c963e2683 (Add HLO pass to rewrite marked dynamic constants)
+ #include "xla/service/all_to_all_decomposer.h"
+ #include "xla/service/batched_gather_scatter_normalizer.h"
+ #include "xla/service/batchnorm_expander.h"
+@@ -456,6 +452,23 @@ void AddHloVerifier(HloPassPipeline* pipeline, HloVerifierOpts&& opts = {},
+   }
+ }
+ 
++bool DynamicConstantRewriterEnabled(const HloModule* module) {
++  const auto& extra_options =
++      module->config().debug_options().xla_backend_extra_options();
++  auto it = extra_options.find("xla_cpu_disable_dynamic_constant_rewriter");
++  if (it == extra_options.end()) {
++    return true;
++  }
++  bool disabled = false;
++  if (!absl::SimpleAtob(it->second, &disabled)) {
++    LOG(WARNING)
++        << "Ignoring invalid xla_cpu_disable_dynamic_constant_rewriter value: "
++        << it->second;
++    return true;
++  }
++  return !disabled;
++}
++
+ std::unique_ptr<HloPassFix<HloPassPipeline>> CreateSimplificationPipeline(
+     absl::string_view name, HloModule* module, bool is_fusion_emitters) {
+   // Run the following passes to a fixed point.
+@@ -501,7 +514,9 @@ std::unique_ptr<HloPassFix<HloPassPipeline>> CreateSimplificationPipeline(
+       options::FoldAllConstants(module->config())
+           ? HloConstantFolding::Level::kAggressive
+           : HloConstantFolding::Level::kDefault);
+-  pipeline->AddPass<DynamicConstantRewriter>();
++  if (DynamicConstantRewriterEnabled(module)) {
++    pipeline->AddPass<DynamicConstantRewriter>();
++  }
+   pipeline->AddPass<ConditionalSimplifier>();
+ 
+   return pipeline;
