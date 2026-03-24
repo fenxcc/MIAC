@@ -1,0 +1,144 @@
+From ac6a6b05a9e9d8b0706b987ce95f88727f347a5e Mon Sep 17 00:00:00 2001
+From: fenxcc <cuixiaofeng1@huawei.com>
+Date: Tue, 24 Mar 2026 22:31:11 +0800
+Subject: [PATCH] Add tf_xla_exclude_cluster_ids option
+
+---
+ tensorflow/compiler/jit/flags.cc              |  7 +++
+ tensorflow/compiler/jit/flags.h               |  5 ++
+ .../compiler/jit/mark_for_compilation_pass.cc | 50 ++++++++++++++++++-
+ 3 files changed, 61 insertions(+), 1 deletion(-)
+
+diff --git a/tensorflow/compiler/jit/flags.cc b/tensorflow/compiler/jit/flags.cc
+index 212eca3e031..86386787508 100644
+--- a/tensorflow/compiler/jit/flags.cc
++++ b/tensorflow/compiler/jit/flags.cc
+@@ -140,6 +140,12 @@ void AppendMarkForCompilationPassFlagsInternal(std::vector<Flag>* flag_list) {
+            "Exclude the operations from auto-clustering. "
+            "If multiple, separate them with commas."
+            " Where, Some_other_ops"),
++      Flag("tf_xla_exclude_cluster_ids",
++           &mark_for_compilation_flags->tf_xla_exclude_cluster_ids,
++           "(experimental) Exclude auto-clustering for specific clusters by "
++           "generated cluster sequence number (comma-separated integers). The "
++           "sequence number is the trailing numeric token of the generated "
++           "cluster name, e.g. cluster_7 or cluster_<fingerprint>_7."),
+       Flag("tf_xla_clustering_debug",
+            &mark_for_compilation_flags->tf_xla_clustering_debug,
+            "Dump graphs during XLA compilation."),
+@@ -268,6 +274,7 @@ void AllocateAndParseFlags() {
+   mark_for_compilation_flags->tf_xla_disable_strict_signature_checks = false;
+   mark_for_compilation_flags->tf_xla_persistent_cache_prefix =
+       "xla_compile_cache";
++  mark_for_compilation_flags->tf_xla_exclude_cluster_ids = "";
+ 
+   device_flags = new XlaDeviceFlags;
+   device_flags->tf_xla_compile_on_demand = false;
+diff --git a/tensorflow/compiler/jit/flags.h b/tensorflow/compiler/jit/flags.h
+index 971dd8a7a38..55644b8406d 100644
+--- a/tensorflow/compiler/jit/flags.h
++++ b/tensorflow/compiler/jit/flags.h
+@@ -74,6 +74,11 @@ struct MarkForCompilationPassFlags {
+   // If non-empty, remove following operations from XLA clustering excludelist.
+   string tf_xla_cluster_exclude_ops;
+ 
++  // If non-empty, excludes clusters by generated cluster sequence number.
++  // Comma-separated integers. The number refers to the trailing numeric token
++  // of the generated cluster name (e.g. "cluster_7" or "cluster_<fp>_7").
++  string tf_xla_exclude_cluster_ids;
++
+   // Dump graphs during XLA compilation.
+   bool tf_xla_clustering_debug;
+ 
+diff --git a/tensorflow/compiler/jit/mark_for_compilation_pass.cc b/tensorflow/compiler/jit/mark_for_compilation_pass.cc
+index 5697476068f..6bb178c7371 100644
+--- a/tensorflow/compiler/jit/mark_for_compilation_pass.cc
++++ b/tensorflow/compiler/jit/mark_for_compilation_pass.cc
+@@ -37,6 +37,8 @@ limitations under the License.
+ #include "absl/container/flat_hash_set.h"
+ #include "absl/status/statusor.h"
+ #include "absl/strings/str_join.h"
++#include "absl/strings/ascii.h"
++#include "absl/strings/str_split.h"
+ #include "tensorflow/compiler/jit/compilability_check_util.h"
+ #include "tensorflow/compiler/jit/deadness_analysis.h"
+ #include "tensorflow/compiler/jit/defs.h"
+@@ -136,6 +138,8 @@ class MarkForCompilationPassImpl {
+     int annotate_cluster_id;
+ 
+     bool enable_cluster_parallel;
++
++    string tf_xla_exclude_cluster_ids;
+   };
+ 
+   MarkForCompilationPassImpl(DebugOptions debug_options, Graph* graph,
+@@ -1257,6 +1261,40 @@ int64_t GetNextClusterSequenceNumber(uint64 fingerprint) {
+   return ClusterSequenceNumberGenerator::Global().GetNext(fingerprint);
+ }
+ 
++// Parses a comma-separated list of int64s. Invalid tokens are ignored.
++static absl::flat_hash_set<int64_t> ParseClusterSequenceNumberList(
++    absl::string_view s) {
++  absl::flat_hash_set<int64_t> out;
++  for (absl::string_view tok : absl::StrSplit(s, ',')) {
++    tok = absl::StripAsciiWhitespace(tok);
++    if (tok.empty()) continue;
++    int64_t v = 0;
++    if (absl::SimpleAtoi(tok, &v)) {
++      out.insert(v);
++    }
++  }
++  return out;
++}
++
++// Extract the generated cluster sequence number from a cluster name.
++// Supports: "cluster_<seq>", "cluster_<fp>_<seq>", and
++// "<prefix>_cluster_<fp>_<seq>" by taking the last '_' separated token.
++static std::optional<int64_t> ExtractClusterSequenceNumber(
++    absl::string_view cluster_name) {
++  if (cluster_name.empty()) return std::nullopt;
++
++  size_t pos = cluster_name.rfind('_');
++  absl::string_view last =
++      (pos == absl::string_view::npos) ? cluster_name
++                                       : cluster_name.substr(pos + 1);
++  last = absl::StripAsciiWhitespace(last);
++  if (last.empty()) return std::nullopt;
++
++  int64_t v = 0;
++  if (!absl::SimpleAtoi(last, &v)) return std::nullopt;
++  return v;
++}
++
+ absl::Status MarkForCompilationPassImpl::CreateClusters() {
+   TF_RET_CHECK(initialized_ && edges_contracted_ && !clusters_created_);
+   clusters_created_ = true;
+@@ -1305,7 +1343,15 @@ absl::Status MarkForCompilationPassImpl::CreateClusters() {
+         absl::StrAppend(&name,
+                         GetNextClusterSequenceNumber(graph_fingerprint_));
+       }
+-
++      if (!debug_options_.exclude_cluster_sequence_numbers.empty()) {
++        if (auto seq = ExtractClusterSequenceNumber(name);
++            seq.has_value() &&
++            debug_options_.exclude_cluster_sequence_numbers.contains(*seq)) {
++          VLOG(1) << "Excluding cluster \"" << name
++                  << "\" due to --tf_xla_exclude_cluster_ids=" << *seq;
++          continue;
++        }
++      }
+       n->AddAttr(kXlaClusterAttr, name);
+       n->AddAttr(kXlaAlreadyClustered, true);
+       VLOG(3) << "Assigning node " << n->name() << " to cluster " << name;
+@@ -2547,6 +2593,8 @@ absl::Status MarkForCompilationPass::Run(
+   debug_options.dump_graphs = flags->tf_xla_clustering_debug;
+   debug_options.annotate_cluster_id = flags->tf_xla_annotate_cluster_id;
+   debug_options.enable_cluster_parallel = flags->tf_xla_cluster_parallel;
++  debug_options.exclude_cluster_sequence_numbers =
++      ParseClusterSequenceNumberList(flags->tf_xla_exclude_cluster_ids);
+ 
+   return MarkForCompilation(options, debug_options);
+ }
+-- 
+2.28.0.windows.1
+
