@@ -1,0 +1,52 @@
+From 6e0a6c861e6c7793cad23f1e2384e46f04862778 Mon Sep 17 00:00:00 2001
+From: fenxcc <cuixiaofeng1@huawei.com>
+Date: Sat, 28 Mar 2026 11:02:50 +0800
+Subject: [PATCH] Tune log for llvm jit option
+
+---
+ .../xla/xla/service/cpu/cpu_compiler.cc       | 29 ++++++++++++++++++-
+ 1 file changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/third_party/xla/xla/service/cpu/cpu_compiler.cc b/third_party/xla/xla/service/cpu/cpu_compiler.cc
+index 18a309d6df1..433f3486fe0 100644
+--- a/third_party/xla/xla/service/cpu/cpu_compiler.cc
++++ b/third_party/xla/xla/service/cpu/cpu_compiler.cc
+@@ -1509,7 +1509,34 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module) {
+   };
+ 
+   TargetMachineFeatures target_machine_features(jit_compiler.target_machine());
+-
++  if (VLOG_IS_ON(1)) {
++    llvm::TargetMachine* tm = jit_compiler.target_machine();
++    VLOG(1) << "[XLA:CPU][JIT] TargetMachine: triple="
++            << tm->getTargetTriple().str() << " cpu=" << tm->getCPU().str()
++            << " features=\"" << tm->getTargetFeatureString().str() << "\""
++            << " opt_level=" << static_cast<int>(tm->getOptLevel())
++            << " code_model="
++            << (tm->getCodeModel().has_value()
++                    ? std::to_string(static_cast<int>(*tm->getCodeModel()))
++                    : std::string("(default)"))
++            << " reloc_model="
++            << (tm->getRelocationModel().has_value()
++                    ? std::to_string(
++                          static_cast<int>(*tm->getRelocationModel()))
++                    : std::string("(default)"));
++
++    VLOG(1) << "[XLA:CPU][JIT] IrCompiler opts: opt_level="
++            << static_cast<int>(IrCompiler::GetCodeGenOptLevel(config))
++            << " optimize_for_size="
++            << options::OptimizeForSizeRequested(config)
++            << " xla_cpu_max_isa=\"" << debug_options.xla_cpu_max_isa() << "\""
++            << " disable_expensive_passes="
++            << debug_options.xla_llvm_disable_expensive_passes()
++            << " slp_vectorizer_disabled="
++            << options::SlpVectorizerDisabled(config)
++            << " disable_loop_unrolling="
++            << options::DisableLoopUnrolling(config);
++  }
+   // TODO(ezhulenev): Once we fully migrate to Thunks current IrEmitter should
+   // be renamed to NestedIrEmitter and be used only for emitting nested (aka
+   // thread local or embedded) computations (reductions, maps, etc.).
+-- 
+2.28.0.windows.1
+
