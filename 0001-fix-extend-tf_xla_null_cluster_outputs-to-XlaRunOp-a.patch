@@ -1,0 +1,257 @@
+From 4dd56073141ce44bc973e9f3fd84be98e99ed91d Mon Sep 17 00:00:00 2001
+From: "copilot-swe-agent[bot]" <198982749+Copilot@users.noreply.github.com>
+Date: Mon, 6 Apr 2026 10:25:49 +0000
+Subject: [PATCH] fix: extend tf_xla_null_cluster_outputs to XlaRunOp and
+ XlaCompileOnDemandOp paths
+
+Agent-Logs-Url: https://github.com/fenxcc/tensorflow/sessions/718e921d-5a91-4f00-8e72-df53e5d57f07
+
+Co-authored-by: fenxcc <64964597+fenxcc@users.noreply.github.com>
+---
+ tensorflow/compiler/jit/kernels/xla_ops.cc    | 72 ++++++-------------
+ .../compiler/jit/xla_compile_on_demand_op.cc  | 25 +++++--
+ tensorflow/compiler/jit/xla_launch_util.cc    | 35 +++++++++
+ tensorflow/compiler/jit/xla_launch_util.h     | 19 +++++
+ 4 files changed, 96 insertions(+), 55 deletions(-)
+
+diff --git a/tensorflow/compiler/jit/kernels/xla_ops.cc b/tensorflow/compiler/jit/kernels/xla_ops.cc
+index e20882ea873..234caf17369 100644
+--- a/tensorflow/compiler/jit/kernels/xla_ops.cc
++++ b/tensorflow/compiler/jit/kernels/xla_ops.cc
+@@ -494,48 +494,6 @@ void RunInThreadPoolIfCollectivesPresent(
+ 
+ }  // namespace
+ 
+-// Populates outputs with default (zero) tensors, bypassing XLA execution.
+-// Used by tf_xla_null_cluster_outputs debug mode: the cluster is compiled
+-// (so shapes are known) but the actual computation is skipped.
+-// Constant outputs still use their compile-time values; resource outputs
+-// still pass through the input resource tensors unchanged.
+-// Non-constant tensor outputs are allocated and zero-initialized on CPU.
+-// Note: on accelerator devices (GPU/TPU) the raw memory is left in an
+-// unspecified state; this is intentional since the flag is a debug-only tool
+-// and callers explicitly do not require numerically correct output values.
+-static absl::Status PopulateNullOutputs(
+-    OpKernelContext* ctx,
+-    const XlaCompiler::CompilationResult* compilation_result) {
+-  se::Stream* stream = ctx->op_device_context()
+-                           ? ctx->op_device_context()->stream()
+-                           : nullptr;
+-  for (int i = 0, end = ctx->num_outputs(); i < end; ++i) {
+-    const DataType& type = compilation_result->outputs[i].type;
+-    if (compilation_result->outputs[i].is_constant) {
+-      TF_RETURN_IF_ERROR(SetOutputForConstant(
+-          ctx, /*requires_copy_to_device=*/stream != nullptr,
+-          compilation_result, i));
+-    } else if (type == DT_RESOURCE) {
+-      int input_index = compilation_result->outputs[i].input_index;
+-      TF_RET_CHECK(input_index >= 0 && input_index < ctx->num_inputs())
+-          << "Invalid input index for resource output " << i << ": "
+-          << input_index;
+-      ctx->set_output(i, ctx->input(input_index));
+-    } else {
+-      Tensor* output_tensor;
+-      TF_RETURN_IF_ERROR(ctx->allocate_output(
+-          i, compilation_result->outputs[i].shape, &output_tensor));
+-      // Zero-initialize on CPU (best-effort; device memory is left as-is
+-      // on accelerators since correctness is not required in this debug mode).
+-      if (stream == nullptr && output_tensor->TotalBytes() > 0) {
+-        memset(const_cast<char*>(output_tensor->tensor_data().data()), 0,
+-               output_tensor->TotalBytes());
+-      }
+-    }
+-  }
+-  return absl::OkStatus();
+-}
+-
+ XlaLocalLaunchBase::XlaLocalLaunchBase(
+     OpKernelConstruction* ctx, const std::vector<int>& constants,
+     const std::vector<int>& resources, const NameAttrList& function,
+@@ -623,7 +581,7 @@ void XlaLocalLaunchBase::ComputeAsync(OpKernelContext* ctx, DoneCallback done) {
+         if (GetXlaOpsCommonFlags()->tf_xla_null_cluster_outputs) {
+           VLOG(1) << "tf_xla_null_cluster_outputs: skipping PJRT execution";
+           OP_REQUIRES_OK_ASYNC(
+-              ctx, PopulateNullOutputs(ctx, compilation_result), done);
++              ctx, PopulateNullOutputs(ctx, compilation_result, /*missing_ctx_input_prefix=*/0), done);
+         } else {
+           OP_REQUIRES_OK_ASYNC(
+               ctx,
+@@ -701,7 +659,7 @@ void XlaLocalLaunchBase::ComputeAsync(OpKernelContext* ctx, DoneCallback done) {
+       if (GetXlaOpsCommonFlags()->tf_xla_null_cluster_outputs) {
+         VLOG(1) << "tf_xla_null_cluster_outputs: skipping XLA execution";
+         OP_REQUIRES_OK_ASYNC(
+-            ctx, PopulateNullOutputs(ctx, compilation_result), done);
++            ctx, PopulateNullOutputs(ctx, compilation_result, /*missing_ctx_input_prefix=*/0), done);
+       } else {
+         absl::StatusOr<xla::ExecutionOutput> execution_output = RunExecutable(
+             platform_info, launch_context, std::move(*execution_inputs),
+@@ -966,11 +924,19 @@ void XlaRunOp::Compute(OpKernelContext* ctx) {
+                              closure.num_constant_args());
+       OP_REQUIRES_OK(ctx, updated_variables.status());
+       OP_REQUIRES_OK(ctx, LockVariables(absl::MakeSpan(*updated_variables)));
+-      OP_REQUIRES_OK(
+-          ctx, RunPjRtExecutable(closure.num_constant_args(), inputs,
+-                                 variable_snapshots, *updated_variables,
+-                                 *closure.compilation_result(),
+-                                 closure.client(), closure.executable(), ctx));
++      if (GetXlaOpsCommonFlags()->tf_xla_null_cluster_outputs) {
++        VLOG(1) << "tf_xla_null_cluster_outputs: skipping PJRT execution (XlaRunOp)";
++        OP_REQUIRES_OK(ctx,
++                       PopulateNullOutputs(ctx, closure.compilation_result(),
++                                           closure.num_constant_args()));
++      } else {
++        OP_REQUIRES_OK(
++            ctx,
++            RunPjRtExecutable(closure.num_constant_args(), inputs,
++                               variable_snapshots, *updated_variables,
++                               *closure.compilation_result(),
++                               closure.client(), closure.executable(), ctx));
++      }
+     }
+ 
+     OP_REQUIRES_OK(ctx, absl::OkStatus());
+@@ -1025,6 +991,14 @@ void XlaRunOp::Compute(OpKernelContext* ctx) {
+       GetRecvDeviceMemoryFunction(ctx, key);
+   run_options.set_recv_device_memory_function(&recv_function);
+ 
++  if (GetXlaOpsCommonFlags()->tf_xla_null_cluster_outputs) {
++    VLOG(1) << "tf_xla_null_cluster_outputs: skipping XLA execution (XlaRunOp)";
++    OP_REQUIRES_OK(ctx,
++                   PopulateNullOutputs(ctx, closure.compilation_result(),
++                                       closure.num_constant_args()));
++    return;
++  }
++
+   absl::StatusOr<xla::ExecutionOutput> execution_output = RunExecutable(
+       platform_info_, launch_context, std::move(*execution_inputs), run_options,
+       closure.executable(), ctx, allocator.get());
+diff --git a/tensorflow/compiler/jit/xla_compile_on_demand_op.cc b/tensorflow/compiler/jit/xla_compile_on_demand_op.cc
+index 119e2889eeb..c6438720193 100644
+--- a/tensorflow/compiler/jit/xla_compile_on_demand_op.cc
++++ b/tensorflow/compiler/jit/xla_compile_on_demand_op.cc
+@@ -146,6 +146,13 @@ absl::Status XlaCompileOnDemandOp::Run(
+   TF_RETURN_IF_ERROR(execution_inputs.status());
+ 
+   VLOG(2) << "Executing computation: " << name();
++
++  if (GetXlaOpsCommonFlags()->tf_xla_null_cluster_outputs) {
++    VLOG(1) << "tf_xla_null_cluster_outputs: skipping XLA execution "
++               "(XlaCompileOnDemandOp::Run)";
++    return PopulateNullOutputs(ctx, result, /*missing_ctx_input_prefix=*/0);
++  }
++
+   xla::ExecutableRunOptions run_options;
+   xla::gpu::GpuExecutableRunOptions gpu_options;
+   xla::DeviceAssignment device_assignment;
+@@ -280,13 +287,19 @@ void XlaCompileOnDemandOp::Compute(OpKernelContext* ctx) {
+     VLOG(2) << "Compiled op with PJRT: " << ctx->status();
+     VLOG(2) << "result != nullptr: " << (result != nullptr);
+     VLOG(2) << "pjrt_executable != nullptr: " << (pjrt_executable != nullptr);
+-    VLOG(2) << "Executing with PJRT ...";
+ 
+-    OP_REQUIRES_OK(ctx, RunPjRtExecutable(inputs, variables, *result,
+-                                          pjrt_device_compiler->client(),
+-                                          pjrt_executable, ctx));
+-
+-    VLOG(2) << "Completed executing with PJRT!";
++    if (GetXlaOpsCommonFlags()->tf_xla_null_cluster_outputs) {
++      VLOG(1) << "tf_xla_null_cluster_outputs: skipping PJRT execution "
++                 "(XlaCompileOnDemandOp)";
++      OP_REQUIRES_OK(
++          ctx, PopulateNullOutputs(ctx, result, /*missing_ctx_input_prefix=*/0));
++    } else {
++      VLOG(2) << "Executing with PJRT ...";
++      OP_REQUIRES_OK(ctx, RunPjRtExecutable(inputs, variables, *result,
++                                            pjrt_device_compiler->client(),
++                                            pjrt_executable, ctx));
++      VLOG(2) << "Completed executing with PJRT!";
++    }
+   } else {
+     ResourceVarsSnapshot variable_args;
+     std::vector<XlaCompiler::Argument> args;
+diff --git a/tensorflow/compiler/jit/xla_launch_util.cc b/tensorflow/compiler/jit/xla_launch_util.cc
+index 8ccb236897c..f30b0567fd4 100644
+--- a/tensorflow/compiler/jit/xla_launch_util.cc
++++ b/tensorflow/compiler/jit/xla_launch_util.cc
+@@ -17,6 +17,7 @@ limitations under the License.
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -343,6 +344,40 @@ absl::Status SetOutputForConstant(
+   return absl::OkStatus();
+ }
+ 
++absl::Status PopulateNullOutputs(
++    OpKernelContext* ctx,
++    const XlaCompiler::CompilationResult* compilation_result,
++    int missing_ctx_input_prefix) {
++  se::Stream* stream =
++      ctx->op_device_context() ? ctx->op_device_context()->stream() : nullptr;
++  for (int i = 0, end = ctx->num_outputs(); i < end; ++i) {
++    const DataType& type = compilation_result->outputs[i].type;
++    if (compilation_result->outputs[i].is_constant) {
++      TF_RETURN_IF_ERROR(SetOutputForConstant(
++          ctx, /*requires_copy_to_device=*/stream != nullptr,
++          compilation_result, i));
++    } else if (type == DT_RESOURCE) {
++      int input_index =
++          compilation_result->outputs[i].input_index - missing_ctx_input_prefix;
++      TF_RET_CHECK(input_index >= 0 && input_index < ctx->num_inputs())
++          << "Invalid input index for resource output " << i << ": "
++          << input_index;
++      ctx->set_output(i, ctx->input(input_index));
++    } else {
++      Tensor* output_tensor;
++      TF_RETURN_IF_ERROR(ctx->allocate_output(
++          i, compilation_result->outputs[i].shape, &output_tensor));
++      // Zero-initialize on CPU (best-effort; device memory is left as-is on
++      // accelerators since correctness is not required in this debug mode).
++      if (stream == nullptr && output_tensor->TotalBytes() > 0) {
++        memset(const_cast<char*>(output_tensor->tensor_data().data()), 0,
++               output_tensor->TotalBytes());
++      }
++    }
++  }
++  return absl::OkStatus();
++}
++
+ static absl::StatusOr<Var*> GetOrCreateResourceVar(
+     OpKernelContext* ctx, const ResourceHandle& handle,
+     const XlaCompiler::ResourceUpdate& write) {
+diff --git a/tensorflow/compiler/jit/xla_launch_util.h b/tensorflow/compiler/jit/xla_launch_util.h
+index 2876b3a7b96..2e9940332ea 100644
+--- a/tensorflow/compiler/jit/xla_launch_util.h
++++ b/tensorflow/compiler/jit/xla_launch_util.h
+@@ -54,6 +54,25 @@ absl::Status SetOutputForConstant(
+     OpKernelContext* ctx, bool requires_copy_to_device,
+     const XlaCompiler::CompilationResult* compilation_result, int output_num);
+ 
++// Populates OpKernelContext outputs with default (zero) tensors, bypassing XLA
++// execution.  Used by the tf_xla_null_cluster_outputs debug flag: the cluster
++// is still compiled (so output shapes/types are known) but the actual
++// computation is skipped.
++//
++// Constant outputs still use their compile-time values; DT_RESOURCE outputs
++// pass through the corresponding input resource tensor unchanged; all other
++// outputs are allocated with the correct shape and type and zero-initialized
++// on CPU (on accelerators the memory is left in an unspecified state since
++// the flag is a debug-only tool and callers do not require correct values).
++//
++// `missing_ctx_input_prefix` has the same meaning as in PopulateOutputs: the
++// number of leading inputs present in the compilation_result that are absent
++// from the OpKernelContext (e.g. must-be-constant args in _XlaRun ops).
++absl::Status PopulateNullOutputs(
++    OpKernelContext* ctx,
++    const XlaCompiler::CompilationResult* compilation_result,
++    int missing_ctx_input_prefix);
++
+ // Converts input tensors and variables which are parameters of the
+ // XlaComputation into PjRtBuffers to be fed as input to the
+ // PjRtLoadedExecutable.
+-- 
+2.43.0
+
