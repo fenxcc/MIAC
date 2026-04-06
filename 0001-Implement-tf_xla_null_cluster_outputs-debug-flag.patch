@@ -1,0 +1,218 @@
+From b4e0af78493d418e3bb0753d65aef8e3bbb762db Mon Sep 17 00:00:00 2001
+From: "copilot-swe-agent[bot]" <198982749+Copilot@users.noreply.github.com>
+Date: Mon, 6 Apr 2026 12:43:33 +0000
+Subject: [PATCH 1/2] Implement tf_xla_null_cluster_outputs debug flag
+
+Agent-Logs-Url: https://github.com/fenxcc/tensorflow/sessions/21877338-b909-4830-927b-c1625bae8b98
+
+Co-authored-by: fenxcc <64964597+fenxcc@users.noreply.github.com>
+---
+ tensorflow/compiler/jit/flags.cc           |   9 ++
+ tensorflow/compiler/jit/flags.h            |   8 ++
+ tensorflow/compiler/jit/kernels/xla_ops.cc | 108 ++++++++++++++++-----
+ 3 files changed, 103 insertions(+), 22 deletions(-)
+
+diff --git a/tensorflow/compiler/jit/flags.cc b/tensorflow/compiler/jit/flags.cc
+index 10756ddf9de..fb18714d14b 100644
+--- a/tensorflow/compiler/jit/flags.cc
++++ b/tensorflow/compiler/jit/flags.cc
+@@ -220,6 +220,7 @@ void AllocateAndParseFlags() {
+   build_ops_flags->tf_xla_check_cluster_input_numerics = false;
+   build_ops_flags->tf_xla_check_cluster_output_numerics = false;
+   build_ops_flags->tf_xla_disable_constant_folding = false;
++  build_ops_flags->tf_xla_null_cluster_outputs = false;
+   build_ops_flags->tf_xla_disable_full_embedding_pipelining = false;
+   build_ops_flags->tf_xla_disable_full_embedding_pipelining_with_summaries =
+       true;
+@@ -310,6 +311,14 @@ void AllocateAndParseFlags() {
+             &build_ops_flags->tf_xla_disable_constant_folding,
+             "If true then disables constant folding on TF graph before XLA "
+             "compilation."),
++        Flag("tf_xla_null_cluster_outputs",
++             &build_ops_flags->tf_xla_null_cluster_outputs,
++             "If true then XLA clusters are compiled but not executed. "
++             "Outputs are filled with null/zero values: constant outputs "
++             "return their compile-time values, DT_RESOURCE outputs pass "
++             "input resource tensors through unchanged, and all other outputs "
++             "are zero-initialized CPU tensors with the correct type and "
++             "shape. Only the CPU scenario is considered."),
+        Flag("tf_xla_disable_full_embedding_pipelining",
+             &build_ops_flags->tf_xla_disable_full_embedding_pipelining,
+             "If true then disables full embedding pipelining and instead use "
+diff --git a/tensorflow/compiler/jit/flags.h b/tensorflow/compiler/jit/flags.h
+index 0d0c5082cf9..ed5ac377412 100644
+--- a/tensorflow/compiler/jit/flags.h
++++ b/tensorflow/compiler/jit/flags.h
+@@ -273,6 +273,14 @@ struct BuildXlaOpsPassFlags {
+   // guarantee that tests are run on XLA and not on TF's CPU implementation.
+   bool tf_xla_disable_constant_folding;
+ 
++  // If true, XLA clusters are compiled but not executed. Outputs are filled
++  // with null/zero values instead of actual computation results:
++  //   - Constant outputs still return their compile-time constant values.
++  //   - DT_RESOURCE outputs pass the input resource tensor through unchanged.
++  //   - All other outputs are allocated with the correct type and shape and
++  //     zero-initialized on the CPU. Only the CPU scenario is considered.
++  bool tf_xla_null_cluster_outputs;
++
+   // Disables full embedding pipelining when true. Instead, strict SparseCore
+   // TensorCore sequencing will be used.
+   bool tf_xla_disable_full_embedding_pipelining;
+diff --git a/tensorflow/compiler/jit/kernels/xla_ops.cc b/tensorflow/compiler/jit/kernels/xla_ops.cc
+index 468b85280e2..3d2c63502a1 100644
+--- a/tensorflow/compiler/jit/kernels/xla_ops.cc
++++ b/tensorflow/compiler/jit/kernels/xla_ops.cc
+@@ -16,6 +16,7 @@ limitations under the License.
+ #include "tensorflow/compiler/jit/kernels/xla_ops.h"
+ 
+ #include <cstdint>
++#include <cstring>
+ #include <functional>
+ #include <map>
+ #include <memory>
+@@ -481,6 +482,40 @@ void RunInThreadPoolIfCollectivesPresent(
+   }
+ }
+ 
++// Populates ctx outputs with null/zero values, skipping actual XLA execution.
++// Used when tf_xla_null_cluster_outputs is enabled for debugging.
++//   - Constant outputs: returns the compiled constant value.
++//   - DT_RESOURCE outputs: passes the corresponding input tensor through.
++//   - All other outputs: allocates a zero-initialized CPU tensor.
++static absl::Status PopulateNullOutputs(
++    OpKernelContext* ctx,
++    const XlaCompiler::CompilationResult* compilation_result,
++    int missing_ctx_input_prefix) {
++  CHECK_EQ(ctx->num_outputs(), compilation_result->outputs.size());
++  for (int i = 0; i < ctx->num_outputs(); ++i) {
++    const XlaOutputDescription& descr = compilation_result->outputs[i];
++    if (descr.is_constant) {
++      TF_RETURN_IF_ERROR(SetOutputForConstant(
++          ctx, /*requires_copy_to_device=*/false, compilation_result, i));
++    } else if (descr.type == DT_RESOURCE) {
++      int input_index = descr.input_index - missing_ctx_input_prefix;
++      TF_RET_CHECK(input_index >= 0 && input_index < ctx->num_inputs())
++          << "Invalid input index for null output " << i << ": " << input_index;
++      ctx->set_output(i, ctx->input(input_index));
++    } else {
++      Tensor* output_tensor;
++      TF_RETURN_IF_ERROR(ctx->allocate_output(i, descr.shape, &output_tensor));
++      // Zero-initialize the output buffer. CPU tensors are not guaranteed to
++      // be zero-initialized by the allocator.
++      if (descr.type != DT_STRING && output_tensor->NumElements() > 0) {
++        auto raw = output_tensor->tensor_data();
++        memset(const_cast<char*>(raw.data()), 0, raw.size());
++      }
++    }
++  }
++  return absl::OkStatus();
++}
++
+ }  // namespace
+ 
+ XlaLocalLaunchBase::XlaLocalLaunchBase(OpKernelConstruction* ctx,
+@@ -568,11 +603,19 @@ void XlaLocalLaunchBase::ComputeAsync(OpKernelContext* ctx, DoneCallback done) {
+             done);
+         OP_REQUIRES_OK_ASYNC(ctx, LockVariables(absl::MakeSpan(variable_infos)),
+                              done);
+-        OP_REQUIRES_OK_ASYNC(
+-            ctx,
+-            RunPjRtExecutable(inputs, variable_infos, *compilation_result,
+-                              pjrt_client, pjrt_executable, ctx),
+-            done);
++        if (GetBuildXlaOpsPassFlags()->tf_xla_null_cluster_outputs) {
++          OP_REQUIRES_OK_ASYNC(
++              ctx,
++              PopulateNullOutputs(ctx, compilation_result,
++                                  /*missing_ctx_input_prefix=*/0),
++              done);
++        } else {
++          OP_REQUIRES_OK_ASYNC(
++              ctx,
++              RunPjRtExecutable(inputs, variable_infos, *compilation_result,
++                                pjrt_client, pjrt_executable, ctx),
++              done);
++        }
+       }
+       VLOG(2) << "Done executing with PJRT.";
+       done();
+@@ -640,19 +683,27 @@ void XlaLocalLaunchBase::ComputeAsync(OpKernelContext* ctx, DoneCallback done) {
+       xla::RunId run_id(0);
+       run_options.set_run_id(run_id);
+ 
+-      absl::StatusOr<xla::ExecutionOutput> execution_output = RunExecutable(
+-          platform_info, launch_context, std::move(*execution_inputs),
+-          run_options, executable, ctx, allocator.get());
+-      OP_REQUIRES_ASYNC(ctx, execution_output.ok(), execution_output.status(),
+-                        done);
++      if (GetBuildXlaOpsPassFlags()->tf_xla_null_cluster_outputs) {
++        OP_REQUIRES_OK_ASYNC(
++            ctx,
++            PopulateNullOutputs(ctx, compilation_result,
++                                /*missing_ctx_input_prefix=*/0),
++            done);
++      } else {
++        absl::StatusOr<xla::ExecutionOutput> execution_output = RunExecutable(
++            platform_info, launch_context, std::move(*execution_inputs),
++            run_options, executable, ctx, allocator.get());
++        OP_REQUIRES_ASYNC(ctx, execution_output.ok(), execution_output.status(),
++                          done);
+ 
+-      OP_REQUIRES_OK_ASYNC(
+-          ctx,
+-          launch_context.PopulateOutputs(
+-              ctx, compilation_result, execution_output->ConsumeResult(),
+-              /*missing_ctx_input_prefix=*/0, absl::MakeSpan(variable_infos),
+-              input_output_alias, resource_var_ptrs),
+-          done);
++        OP_REQUIRES_OK_ASYNC(
++            ctx,
++            launch_context.PopulateOutputs(
++                ctx, compilation_result, execution_output->ConsumeResult(),
++                /*missing_ctx_input_prefix=*/0, absl::MakeSpan(variable_infos),
++                input_output_alias, resource_var_ptrs),
++            done);
++      }
+       VLOG(1) << "Done";
+     }
+     done();
+@@ -902,11 +953,17 @@ void XlaRunOp::Compute(OpKernelContext* ctx) {
+                              closure.num_constant_args());
+       OP_REQUIRES_OK(ctx, updated_variables.status());
+       OP_REQUIRES_OK(ctx, LockVariables(absl::MakeSpan(*updated_variables)));
+-      OP_REQUIRES_OK(
+-          ctx, RunPjRtExecutable(closure.num_constant_args(), inputs,
+-                                 variable_snapshots, *updated_variables,
+-                                 *closure.compilation_result(),
+-                                 closure.client(), closure.executable(), ctx));
++      if (GetBuildXlaOpsPassFlags()->tf_xla_null_cluster_outputs) {
++        OP_REQUIRES_OK(ctx,
++                       PopulateNullOutputs(ctx, closure.compilation_result(),
++                                           closure.num_constant_args()));
++      } else {
++        OP_REQUIRES_OK(
++            ctx, RunPjRtExecutable(closure.num_constant_args(), inputs,
++                                   variable_snapshots, *updated_variables,
++                                   *closure.compilation_result(),
++                                   closure.client(), closure.executable(), ctx));
++      }
+     }
+ 
+     OP_REQUIRES_OK(ctx, absl::OkStatus());
+@@ -961,6 +1018,13 @@ void XlaRunOp::Compute(OpKernelContext* ctx) {
+       GetRecvDeviceMemoryFunction(ctx, key);
+   run_options.set_recv_device_memory_function(&recv_function);
+ 
++  if (GetBuildXlaOpsPassFlags()->tf_xla_null_cluster_outputs) {
++    OP_REQUIRES_OK(ctx,
++                   PopulateNullOutputs(ctx, closure.compilation_result(),
++                                       closure.num_constant_args()));
++    return;
++  }
++
+   absl::StatusOr<xla::ExecutionOutput> execution_output = RunExecutable(
+       platform_info_, launch_context, std::move(*execution_inputs), run_options,
+       closure.executable(), ctx, allocator.get());
+-- 
+2.43.0
+

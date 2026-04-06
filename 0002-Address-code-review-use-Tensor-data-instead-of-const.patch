@@ -1,0 +1,45 @@
+From 142185c919bcd683a3b873f7eaec448e8669da3c Mon Sep 17 00:00:00 2001
+From: "copilot-swe-agent[bot]" <198982749+Copilot@users.noreply.github.com>
+Date: Mon, 6 Apr 2026 12:44:38 +0000
+Subject: [PATCH 2/2] Address code review: use Tensor::data() instead of
+ const_cast, clarify CPU-only comment
+
+Agent-Logs-Url: https://github.com/fenxcc/tensorflow/sessions/21877338-b909-4830-927b-c1625bae8b98
+
+Co-authored-by: fenxcc <64964597+fenxcc@users.noreply.github.com>
+---
+ tensorflow/compiler/jit/flags.h            | 3 ++-
+ tensorflow/compiler/jit/kernels/xla_ops.cc | 3 +--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/tensorflow/compiler/jit/flags.h b/tensorflow/compiler/jit/flags.h
+index ed5ac377412..5584425b77c 100644
+--- a/tensorflow/compiler/jit/flags.h
++++ b/tensorflow/compiler/jit/flags.h
+@@ -278,7 +278,8 @@ struct BuildXlaOpsPassFlags {
+   //   - Constant outputs still return their compile-time constant values.
+   //   - DT_RESOURCE outputs pass the input resource tensor through unchanged.
+   //   - All other outputs are allocated with the correct type and shape and
+-  //     zero-initialized on the CPU. Only the CPU scenario is considered.
++  //     zero-initialized. Only CPU (host) tensors are supported; this flag
++  //     should not be used with GPU or other accelerator devices.
+   bool tf_xla_null_cluster_outputs;
+ 
+   // Disables full embedding pipelining when true. Instead, strict SparseCore
+diff --git a/tensorflow/compiler/jit/kernels/xla_ops.cc b/tensorflow/compiler/jit/kernels/xla_ops.cc
+index 3d2c63502a1..2028743944f 100644
+--- a/tensorflow/compiler/jit/kernels/xla_ops.cc
++++ b/tensorflow/compiler/jit/kernels/xla_ops.cc
+@@ -508,8 +508,7 @@ static absl::Status PopulateNullOutputs(
+       // Zero-initialize the output buffer. CPU tensors are not guaranteed to
+       // be zero-initialized by the allocator.
+       if (descr.type != DT_STRING && output_tensor->NumElements() > 0) {
+-        auto raw = output_tensor->tensor_data();
+-        memset(const_cast<char*>(raw.data()), 0, raw.size());
++        memset(output_tensor->data(), 0, output_tensor->TotalBytes());
+       }
+     }
+   }
+-- 
+2.43.0
+
