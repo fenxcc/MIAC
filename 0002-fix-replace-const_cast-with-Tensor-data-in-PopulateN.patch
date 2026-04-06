@@ -1,0 +1,43 @@
+From e6966deb3d7e1d845041842a4b631ab38550c918 Mon Sep 17 00:00:00 2001
+From: "copilot-swe-agent[bot]" <198982749+Copilot@users.noreply.github.com>
+Date: Mon, 6 Apr 2026 11:25:09 +0000
+Subject: [PATCH 2/3] fix: replace const_cast with Tensor::data() in
+ PopulateNullOutputs
+
+Agent-Logs-Url: https://github.com/fenxcc/tensorflow/sessions/a65ca1af-88d9-42d5-82d5-82838f53cfce
+
+Co-authored-by: fenxcc <64964597+fenxcc@users.noreply.github.com>
+---
+ tensorflow/compiler/jit/kernels/xla_ops.cc | 1 -
+ tensorflow/compiler/jit/xla_launch_util.cc | 3 +--
+ 2 files changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/tensorflow/compiler/jit/kernels/xla_ops.cc b/tensorflow/compiler/jit/kernels/xla_ops.cc
+index c6aa2043f90..332d90cfca8 100644
+--- a/tensorflow/compiler/jit/kernels/xla_ops.cc
++++ b/tensorflow/compiler/jit/kernels/xla_ops.cc
+@@ -1012,7 +1012,6 @@ void XlaRunOp::Compute(OpKernelContext* ctx) {
+       GetRecvDeviceMemoryFunction(ctx, key);
+   run_options.set_recv_device_memory_function(&recv_function);
+ 
+-
+   absl::StatusOr<xla::ExecutionOutput> execution_output = RunExecutable(
+       platform_info_, launch_context, std::move(*execution_inputs), run_options,
+       closure.executable(), ctx, allocator.get());
+diff --git a/tensorflow/compiler/jit/xla_launch_util.cc b/tensorflow/compiler/jit/xla_launch_util.cc
+index f30b0567fd4..9189eb02fdc 100644
+--- a/tensorflow/compiler/jit/xla_launch_util.cc
++++ b/tensorflow/compiler/jit/xla_launch_util.cc
+@@ -370,8 +370,7 @@ absl::Status PopulateNullOutputs(
+       // Zero-initialize on CPU (best-effort; device memory is left as-is on
+       // accelerators since correctness is not required in this debug mode).
+       if (stream == nullptr && output_tensor->TotalBytes() > 0) {
+-        memset(const_cast<char*>(output_tensor->tensor_data().data()), 0,
+-               output_tensor->TotalBytes());
++        memset(output_tensor->data(), 0, output_tensor->TotalBytes());
+       }
+     }
+   }
+-- 
+2.43.0
+
