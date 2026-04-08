@@ -1,4 +1,3 @@
-
 #include "tensorflow/core/grappler/optimizers/switch_optimizer.h"
 
 #include "tensorflow/core/framework/tensor.pb.h"
@@ -16,6 +15,19 @@
 namespace tensorflow {
 namespace grappler {
 const string thisPrefix = "swo_";
+
+// To keep the optimization semantics-preserving, restrict predicate combination to predicates
+// that are NOT produced by a Switch node.
+static bool PredicateProducedBySwitch(const NodeMap& node_map, const string& pred_input) {
+  // Strip optional output port and control dependency prefix.
+  if (pred_input.empty()) return false;
+  if (pred_input[0] == '^') return false;
+  int port = 0;
+  const string pred_node_name = ParseNodeName(pred_input, &port);
+  NodeDef* pred_node = node_map.GetNode(pred_node_name);
+  if (pred_node == nullptr) return false;
+  return IsSwitch(*pred_node);
+}
 
 struct SwitchChain {
     // The producer, usually a data node.
@@ -210,17 +222,30 @@ absl::Status SwitchOptimizer::Optimize(Cluster* cluster, const GrapplerItem& ite
   //using predicateChain = std::pair<std::vector<string>, string>;
   for (auto& sc : chains) {
     if (sc.switches.size() <= 1) continue;
+    bool invalid_pred_chain = false;
     for (auto it = sc.switches.begin(); it != sc.switches.end(); ++it) {
       auto thisSwitch = *it;
-      // Always take the last predicate as true in matching
       auto thisPred = thisSwitch.first->input(1);
       auto thisPredValue = thisSwitch.second;
-      //auto thisPredValue = ((std::next(it) == sc.switches.end()) ? true : thisSwitch.second);
+
+      // General safety rule: do not combine predicates that are produced by Switch nodes.
+      // Those values may be "dead" on some paths and using them in LogicalNot/LogicalAnd
+      // can change control-flow semantics (e.g. causing missing RetVal values).
+      if (PredicateProducedBySwitch(node_map, thisPred)) {
+        invalid_pred_chain = true;
+        break;
+      }
+
       sc.predicates.push_back(std::make_pair(thisPred, thisPredValue));
       sc.match_str += "@";
       sc.match_str += thisPred;
       sc.match_str += "^";
       sc.match_str += std::to_string(thisPredValue);
+    }
+
+    if (invalid_pred_chain) {
+      sc.predicates.clear();
+      sc.match_str.clear();
     }
   }
 
@@ -271,8 +296,6 @@ absl::Status SwitchOptimizer::Optimize(Cluster* cluster, const GrapplerItem& ite
           not_op->add_input(thisPredicate);
           not_op->set_name(node_name);
           not_op->set_device(thisDevice);
-          // Not sure if need to set _dtype, as the default LogicalNot does not
-          //(*not_op->mutable_attr())["_dtype"].set_type(DT_BOOL);
           tensorflow::TensorShapeProto* shape =
           (*not_op->mutable_attr())["_output_shapes"]
               .mutable_list()
@@ -296,14 +319,14 @@ absl::Status SwitchOptimizer::Optimize(Cluster* cluster, const GrapplerItem& ite
           and_op->add_input(thisPredicate);
           and_op->set_name(node_name);
           and_op->set_device(thisDevice);
-          // Not sure if need to set _dtype, as the default LogicalAnd does not
-          // (*and_op->mutable_attr())["_dtype"].set_type(DT_BOOL);
           tensorflow::TensorShapeProto* shape =
           (*and_op->mutable_attr())["_output_shapes"]
               .mutable_list()
               ->add_shape();
           shape->set_unknown_rank(true);
           node_map.AddNode(node_name, and_op);
+          // Output bookkeeping: the AND op depends on BOTH inputs.
+          node_map.AddOutput(prevPredicate, node_name);
           node_map.AddOutput(thisPredicate, node_name);
           thisPredicate = node_name;
         }
