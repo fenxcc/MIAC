@@ -281,10 +281,16 @@ absl::Status SwitchOptimizer::Optimize(Cluster* cluster, const GrapplerItem& ite
     bool first_pred = true;
     string prevPredicate = {};
     bool prevPredValue = true;
+    const int num_preds = static_cast<int>(firstChain.predicates.size());
+    int pred_idx = 1;
     for (auto pred: firstChain.predicates) {
       auto thisPredicate = pred.first;
       auto thisPredValue = pred.second;
-      if (!thisPredValue) {
+
+      // Do not encode the lastSwitch port into P_new. This avoids implicitly
+      // changing the meaning of the last switch outputs.
+      const bool is_last_pred = (pred_idx == num_preds);
+      if (!is_last_pred && !thisPredValue) {
         string node_name = thisPrefix + "not_" + thisPredicate;
         if (node_map.GetNode(node_name) != nullptr) {
           thisPredicate = node_name;
@@ -334,6 +340,7 @@ absl::Status SwitchOptimizer::Optimize(Cluster* cluster, const GrapplerItem& ite
       first_pred = false;
       prevPredicate = thisPredicate;
       prevPredValue = thisPredValue;
+      ++pred_idx;
     }
 
     if (prevPredicate.empty()) continue;
@@ -347,21 +354,6 @@ absl::Status SwitchOptimizer::Optimize(Cluster* cluster, const GrapplerItem& ite
       lastSwitch->set_input(1, prevPredicate);
       node_map.UpdateInput(lastSwitch->name(), old_input0, p.producer->name());
       node_map.UpdateInput(lastSwitch->name(), old_input1, prevPredicate);
-      if (prevPredValue == false) {
-        int consumer_input_size = p.consumer->input().size();
-        string lastSwitchName = lastSwitch->name();
-        for (int i = 0; i< consumer_input_size; i++) {
-          int pos;
-          string consumerInput = p.consumer->input(i);
-          if (lastSwitchName == ParseNodeName(consumerInput, &pos)) {
-            if (pos != 0) {
-              return Status(absl::StatusCode::kNotFound, "consumer of the last switch is not using the false branch");
-            }
-            p.consumer->set_input(i, lastSwitchName + ":1");
-            node_map.UpdateInput(p.consumer->name(), consumerInput, lastSwitchName + ":1");
-          }
-        }
-      }
       VLOG(0) << "Last switch after change: \n";
       VLOG(0) << lastSwitch->DebugString();
     }
